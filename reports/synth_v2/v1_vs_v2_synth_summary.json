@@ -1,0 +1,28 @@
+{
+  "design":"stream_top",
+  "part":"xczu47dr-fsve1156-2-i",
+  "evidence":"v1 existing reports/system versus v2 in-memory synth_design",
+  "resources":{
+    "lut":{"v1":53611,"v2":71499},
+    "ff":{"v1":55561,"v2":69697},
+    "bram":{"v1":163.5,"v2":144.5},
+    "uram":{"v1":44,"v2":44},
+    "dsp":{"v1":525,"v2":3}
+  },
+  "timing":{
+    "synthesis_wns_ns":{"v1":0.016,"v2":0.427},
+    "clock_paths_v2":[{"clock":"rxoutclk_out[0]","wns_ns":1.488,"logic_levels":4},{"clock":"txoutclk_out[0]","wns_ns":0.427,"logic_levels":10},{"clock":"mmcm_clkout0","wns_ns":0.548,"logic_levels":10},{"clock":"clk_out1_system_clk_wiz_0_0","wns_ns":13.178,"logic_levels":7},{"clock":"clk_out1_system_clk_wiz_adc_0","wns_ns":12.785,"logic_levels":9}],
+    "clock_paths_v1":[{"clock":"rxoutclk_out[0]","wns_ns":1.488,"logic_levels":4},{"clock":"txoutclk_out[0]","wns_ns":0.016,"logic_levels":10},{"clock":"mmcm_clkout0","wns_ns":0.518,"logic_levels":9},{"clock":"clk_out1_system_clk_wiz_0_0","wns_ns":6.919,"logic_levels":26},{"clock":"clk_out1_system_clk_wiz_adc_0","wns_ns":5.256,"logic_levels":27}]
+  },
+  "warning_counts":{
+    "SYNTH-6":{"v1":30,"v2":8},
+    "LUTAR-1":{"v1":14,"v2":6},
+    "DCIRST-1":{"v1":26,"v2":0},
+    "DPIP-2":{"v1":164,"v2":0},
+    "DPOP-3":{"v1":117,"v2":0},
+    "DPOP-4":{"v1":84,"v2":0},
+    "Critical_CDC":{"v1":0,"v2":0},
+    "No_clock":{"v1":273,"v2":273},
+    "Unconstrained_internal":{"v1":277,"v2":277}
+  }
+}

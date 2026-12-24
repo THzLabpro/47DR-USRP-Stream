@@ -4,9 +4,24 @@
 
 ## 当前进展
 
-完整系统已完成 Vivado 2025.2 综合、布局布线和离线签核，PS 初始化固件已使用最终路由 XSA 在 Vitis 2025.2 中重新编译。签核采用 9 处精确定点的 RFDC 厂商 IP 跨时钟域（CDC）豁免，仍有下文列出的 Warning。所有测试均在本机执行，未连接 PC1、JTAG 服务或真实板卡，当前结果不包含实板可用性、持续吞吐或射频性能验收。
+本工程保留 `v1` 已路由签核发布包不动，并在当前工程源码上完成 `v2` 架构重构、离线全套回归与非破坏性内存态 Vivado 纯综合检查。按当前阶段要求，`v2` 尚未执行耗时的布局布线（`place_design` / `route_design`）和位流导出，`01_board_release/v3_0_stream` 中的 31 个 `v1` 签核发布文件保持原状。所有测试均在本机执行，未连接 PC1、JTAG 服务或真实板卡，当前结果不包含实板可用性、持续吞吐或射频性能验收。
 
-| 检查对象 | 当前结果 | 证据 |
+### `v2` 重构与纯综合验证结果（当前源码，未跑布局布线）
+
+| 检查对象 | `v2` 当前结果 | 证据 |
+| --- | --- | --- |
+| C/C++ 动态库及压测工具 | 事件驱动 Winsock、24 Gb/s 突发节拍、默认端口 9102，零警告编译通过 | [动态库](build/host/usrp47dr_stream.dll)、[压测工具](build/host/stream_bench.exe) |
+| C/C++ 原生测试 | 20 项通过（含 ABI `0x00010000` 结构体大小与偏移静态断言） | [测试源码](host/tests/test_native.cpp) |
+| Python 控制、流式与负例测试 | 26 项通过（含立即信用流控、中途停供及欠速负例拒绝） | [控制测试](host/tests/test_control.py)、[流式测试](host/tests/test_stream_host.py) |
+| Vitis PS 初始化与 NCO/DSA 邮箱固件 | `rf_usrp_stream_init.elf` 编译通过（新增 RFDC NCO 调谐与 UART1 DSA 控制命令） | [编译脚本](scripts/build_firmware.ps1)、[主程序](software/src/main.c) |
+| 完整 RTL 仿真回归 | 18 项全部通过：8 在途 DDR 环双工总线利用率 93.898%、自检 93.913%，500 MS/s 连续 2,000 包接收零溢出（峰值占用 1 包），4 级流水半带逐点位精确一致 | [回归脚本](scripts/run_rtl_tests.ps1) |
+| Vivado 内存态纯综合（`v1` → `v2`） | 综合 WNS `+0.016 ns` → `+0.427 ns`（312.5 MHz 主域 `+0.427 ns`、300 MHz DDR 域 `+0.548 ns`、62.5 MHz DAC/ADC 域 `+13.178/+12.785 ns` 且逻辑级数 26～27 级降至 7～9 级）；DSP `525` → `3`，BRAM `163.5` → `144.5`；`DCIRST-1` `26` → `0`，`DPIP/DPOP` `365` → `0`，`LUTAR-1` `14` → `6`（用户逻辑为 0），豁免后 `Critical CDC` 为 `0` | [纯综合对比摘要](reports/synth_v2/v1_vs_v2_synth_summary.json)、[纯综合时序](reports/synth_v2/timing_synth.rpt)、[纯综合方法学](reports/synth_v2/methodology_synth.rpt)、[纯综合 DRC](reports/synth_v2/drc_synth.rpt)、[纯综合 CDC](reports/synth_v2/cdc_synth.rpt) |
+
+### `v1` 已签核发布记录（对应 `01_board_release/v3_0_stream`）
+
+`v1` 完整系统已完成 Vivado 2025.2 综合、布局布线和离线签核，PS 初始化固件已使用 `v1` 最终路由 XSA 在 Vitis 2025.2 中编译。签核采用 9 处精确定点的 RFDC 厂商 IP 跨时钟域（CDC）豁免。
+
+| 检查对象 | `v1` 签核结果 | 证据 |
 | --- | --- | --- |
 | C/C++ 动态库及压测工具 | 编译通过 | [构建日志](reports/host_build.log) |
 | C/C++ 单元测试 | 18 项通过 | [测试日志](reports/native_test.log) |
@@ -46,9 +61,9 @@ RTL 回归覆盖环形地址回绕、突发抖动、下游暂停接收、缺包�
 
 ## 数据通路与时钟
 
-TX 依次经过 UDP 9102、报文与序号检查、异步 FIFO、DDR4 环形缓冲、预充起播、补零及半带插值，送入 RFDC。DDR4 使用 31 位字节地址、256 位 AXI 数据、16 beat 突发，环形地址空间为 2 GiB。起播水位默认 64 MiB。
+TX 依次经过 UDP 9102、报文与序号检查、异步 FIFO、DDR4 环形缓冲、预充起播、补零及 4 级对称流水半带插值，送入 RFDC；停流或非有效拍期间 DAC 数据端强制输出零值。`v2` 中 DDR4 使用 31 位字节地址、256 位 AXI 数据、最多 8 笔在途读写（环形缓冲最大 64 beat 突发、DDR 自检最大 128 beat 突发，硬件自动按 4 KiB 与 2 GiB 边界切分），环形地址空间为 2 GiB，起播水位默认 64 MiB。上电复位串联 `DCIRESET` 锁定信号并同步寄存后驱动 MIG 复位。
 
-RX 从 RFDC 的独立 I/Q 输出开始，先按顺序配对，再经过半带抽取和约 1 MiB 的整包 URAM 缓冲，主动发回已建立会话的主机。RX 数据不访问 PL DDR4。缓冲满时按整包丢弃，样点时间轴继续前进并计数。I/Q 配对队列满会停流并保留诊断，防止组件错位后继续输出。
+RX 从 RFDC 的独立 I/Q 输出开始，先按顺序配对，再经过 4 级流水半带抽取，经异步 FIFO 送入 312.5 MHz Ethernet 时钟域内约 1 MiB 的整包 URAM 缓冲（`CASCADE_HEIGHT=4`），主动发回已建立会话的主机。RX 数据不访问 PL DDR4。缓冲满时按整包丢弃，样点时间轴继续前进并计数。I/Q 配对队列满或光口接收链路失锁会触发整包边界优雅停流并保留诊断，支持单发、单收和全双工独立配置。
 
 FPGA 内部数字回环在 TX 插值之前取样，在 RX 抽取之后的入口注入，因此能逐样点精确比较。数字回环 FIFO 满时会暂停该检查路径，不能用其结果证明不可暂停的真实 ADC 连续采样性能。
 
@@ -104,7 +119,7 @@ UDP 9100 沿用 24 B 控制头，格式为 `<HBBIIHHII>`，依次为 magic `0xA7
 | `0x00` | R | 标识 `0x47535431` |
 | `0x04` | R | ABI `0x00010000` |
 | `0x08` | R | bit0 PS 就绪、bit1 通路忙、bit2 DDR 校准、bit3 停流告警 |
-| `0x0c` | RW | bit0 启动、bit1 数字回环、bit2 遇缺包停流、bit3 清零脉冲 |
+| `0x0c` | RW | bit0 启动、bit1 数字回环、bit2 遇缺包停流、bit3 清零脉冲、bit4 禁用 TX（单收）、bit5 禁用 RX（单发） |
 | `0x10` | RW | 0/1/2/3 对应 500/250/125/62.5 MS/s |
 | `0x14` | RW | TX 起播字节水位，32 B 对齐，默认 64 MiB |
 | `0x18` | RW | 静态对端绑定开关，默认 0 |
@@ -118,7 +133,9 @@ UDP 9100 沿用 24 B 控制头，格式为 `<HBBIIHHII>`，依次为 magic `0xA7
 | `0x50` | R | ADC I/Q 配对队列溢出错误数 |
 | `0x54` | RW | CREDIT_STAT 的 TX 包数间隔，默认 64，0 关闭 |
 | `0x58/5c` | RW | CREDIT_STAT 低/高水位字节数，默认 32/128 MiB，0 关闭对应阈值 |
-| `0x70/74` | RW | PL–PS 通用邮箱参数 |
+| `0x60` | R | 宽接收分类、UDP 端点与流入口的协议格式错误累计计数 |
+| `0x64` | R | MAC 接收帧缓冲溢出计数 |
+| `0x70/74` | RW | PL–PS 通用邮箱参数（支持 RFDC NCO 频率/相位复位及 UART1 DSA 衰减设置） |
 | `0x78` | RW | 邮箱命令，序号在高 16 位 |
 | `0x7c` | R | 邮箱完成序号、错误码、存活/忙状态 |
 | `0x80/84` | R | 邮箱返回值 |

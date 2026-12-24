@@ -57,4 +57,29 @@ if($compilerExit -ne 0){throw 'Firmware link failed'}
 & "$gnu\aarch64-none-elf-nm.exe" -n $elf|Set-Content -LiteralPath "$out\symbols.txt"
 "xsa_sha256=$hash`nelf_sha256=$((Get-FileHash -LiteralPath $elf -Algorithm SHA256).Hash)"|Set-Content -LiteralPath "$out\artifacts.txt"
 Write-Output 'STREAM_VITIS_FIRMWARE_BUILD_PASS'
-} finally {$env:TEMP=$previousTemp;$env:TMP=$previousTmp}
+} finally {
+    $env:TEMP=$previousTemp
+    $env:TMP=$previousTmp
+    try {
+        $resolvedTaskTemp=[IO.Path]::GetFullPath($taskTemp)
+        $resolvedPreviousTemp=[IO.Path]::GetFullPath($previousTemp)
+        $previousPrefix=$resolvedPreviousTemp.TrimEnd([IO.Path]::DirectorySeparatorChar,[IO.Path]::AltDirectorySeparatorChar)+[IO.Path]::DirectorySeparatorChar
+        $taskItem=Get-Item -LiteralPath $resolvedTaskTemp -Force -ErrorAction SilentlyContinue
+        $insidePreviousTemp=$resolvedTaskTemp.StartsWith($previousPrefix,[StringComparison]::OrdinalIgnoreCase)
+        $isReparse=$false
+        if($taskItem){
+            $isReparse=(($taskItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or [bool]$taskItem.LinkType
+            if(!$isReparse){
+                $isReparse=@(Get-ChildItem -LiteralPath $resolvedTaskTemp -Force -Recurse -ErrorAction Stop |
+                    Where-Object { (($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or [bool]$_.LinkType }).Count -gt 0
+            }
+        }
+        if($taskItem -and $insidePreviousTemp -and !$isReparse){
+            Remove-Item -LiteralPath $resolvedTaskTemp -Recurse -Force -ErrorAction Stop
+        } elseif($taskItem){
+            Write-Warning "保留未删除的临时目录，未通过路径或符号链接安全校验: $resolvedTaskTemp"
+        }
+    } catch {
+        Write-Warning "删除本脚本临时目录失败: $taskTemp. $($_.Exception.Message)"
+    }
+}

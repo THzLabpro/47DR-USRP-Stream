@@ -104,7 +104,7 @@ module stream_fabric #(parameter ADDR_WIDTH=31,parameter RX_SLOTS=128)(
         .s_valid(ingress_skid_valid&&armed),.s_ready(ingress_skid_ready),.m_clk(ddr_clk),
         .m_data(ring_input),.m_valid(ring_input_valid),.m_ready(ring_input_ready));
     wire [255:0] ring_output;wire ring_output_valid,ring_output_ready,ring_running,ring_idle;
-    assign ddr_idle=!tx_enable||(ring_idle&&!ring_enable);
+    assign ddr_idle=ring_idle&&!ring_enable;
     wire [ADDR_WIDTH:0] ring_level,ring_free;
     wire [63:0] ring_consumed;wire [31:0] ring_errors;
     stream_axi_ring #(.ADDR_WIDTH(ADDR_WIDTH)) ring_i(

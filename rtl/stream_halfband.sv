@@ -54,7 +54,9 @@ module stream_halfband #(parameter INTERPOLATE=0)(
         reg signed [39:0] total_i=0,total_q=0;
         if(!INTERPOLATE||l%2==0)begin:fir_phase
             reg signed [16:0] pair_i[0:3],pair_q[0:3];
-            (* use_dsp="yes" *) reg signed [32:0] product_i[0:3],product_q[0:3];
+            // The four fixed, small coefficients are cheaper as fabric arithmetic
+            // and avoid unpipelined DSP input/output diagnostics.
+            (* use_dsp="no" *) reg signed [32:0] product_i[0:3],product_q[0:3];
             for(t=0;t<4;t=t+1)begin:tap_pipe
                 localparam signed [15:0] C=t==0?-3:t==1?25:t==2?-112:602;
                 always @(posedge clk)if(advance)begin

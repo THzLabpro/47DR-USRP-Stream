@@ -325,9 +325,12 @@ module stream_top(
         .vout32_v_n(vout32_v_n),
         .vout32_v_p(vout32_v_p)
     );
-    wire dci_locked,ddr_sys_rst;
+    wire dci_locked,dci_locked_ref;
+    reg ddr_sys_rst=1'b1;
     DCIRESET dci_reset_i(.RST(power_on_reset),.LOCKED(dci_locked));
-    assign ddr_sys_rst=power_on_reset||!dci_locked;
+    xpm_cdc_single #(.DEST_SYNC_FF(3),.SRC_INPUT_REG(0)) dci_lock_cdc_i(
+        .src_clk(1'b0),.src_in(dci_locked),.dest_clk(reference_clock),.dest_out(dci_locked_ref));
+    always @(posedge reference_clock)ddr_sys_rst<=power_on_reset||!dci_locked_ref;
     pl_ddr4 memory_i(
         .c0_init_calib_complete(c0_init_calib_complete),
         .dbg_clk(),

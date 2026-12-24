@@ -209,12 +209,12 @@ int main(int argc,char **argv) {
     if(mode=="tone")std::printf("TONE sinad_db=%.6f image_rejection_db=%.6f measured_cycles_per_sample=%.12f max_phase_step_error_rad=%.9f\n",
         10*std::log10(signal/residual),10*std::log10(std::norm(corr)/std::max(1e-20,std::norm(image))),
         std::arg(adjacent)/(2*PI),phase_error_max);
-    std::printf("RESULT {\"pass\":%s,\"mode\":\"%s\",\"measurement\":\"%s\",\"samples_compared\":%llu,\"mismatch_words\":%llu,\"tx_samples\":%llu,\"rx_samples\":%llu,\"consumed_samples\":%llu,\"outstanding_samples\":%llu,\"host_queue_drops\":%llu,\"rx_sequence_gaps\":%llu,\"malformed\":%llu,\"underflow\":%u,\"overflow\":%u,\"seq_err\":%u,\"status\":%u,\"measured_seconds\":%.6f,\"achieved_sps\":%.3f,\"max_stall_ms\":%.3f,\"evidence\":\"%s\"}\n",
+    std::printf("RESULT {\"pass\":%s,\"mode\":\"%s\",\"measurement\":\"%s\",\"samples_compared\":%llu,\"mismatch_words\":%llu,\"tx_samples\":%llu,\"rx_samples\":%llu,\"consumed_samples\":%llu,\"outstanding_samples\":%llu,\"host_queue_drops\":%llu,\"rx_sequence_gaps\":%llu,\"malformed\":%llu,\"underflow\":%u,\"overflow\":%u,\"seq_err\":%u,\"observed_status\":%u,\"status\":%u,\"measured_seconds\":%.6f,\"achieved_sps\":%.3f,\"max_stall_ms\":%.3f,\"evidence\":\"%s\"}\n",
         clean?"true":"false",mode.c_str(),continuous?"continuous_window":"finite_drain",(unsigned long long)compared,(unsigned long long)errors,
         (unsigned long long)final_stats.tx_samples,(unsigned long long)final_stats.rx_samples,(unsigned long long)final_stats.consumed_samples,
         (unsigned long long)outstanding,(unsigned long long)final_stats.host_queue_drops,(unsigned long long)final_stats.rx_sequence_gaps,
         (unsigned long long)final_stats.malformed_packets,final_stats.underflow_cnt,final_stats.overflow_cnt,final_stats.seq_err_cnt,
-        final_stats.status,measured_seconds,achieved_sps,max_stall.count()*1000.0,
+        observed_status,final_stats.status,measured_seconds,achieved_sps,max_stall.count()*1000.0,
         ip=="127.0.0.1"?"localhost_protocol_simulator":"remote_udp_peer_unverified");
     u47_close(s);return (clean||allow_faults)?0:1;
 }

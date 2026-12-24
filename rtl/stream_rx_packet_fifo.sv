@@ -14,31 +14,43 @@ module stream_rx_packet_fifo #(parameter PACKET_SLOTS=128)(
 
     (* ram_style="distributed" *) reg [63:0] sample_meta[0:PACKET_SLOTS-1];
     (* ram_style="distributed" *) reg [63:0] packet_meta[0:PACKET_SLOTS-1];
-    reg [AW:0] committed=0,released=0;
+    reg [AW:0] reserved=0,committed=0,released=0;
     reg [7:0] write_beat=0;
     reg dropping=0;
     reg [63:0] packet_seq=0;
-    wire full=occupied_packets==PACKET_SLOTS;
+    reg uram_we=1'b0,uram_commit=1'b0;
+    reg [AW+7:0] uram_waddr={(AW+8){1'b0}};
+    reg [255:0] uram_wdata=256'd0;
+    wire [AW:0] reserved_packets=reserved-released;
+    wire full=reserved_packets==PACKET_SLOTS;
     assign occupied_packets=committed-released;
     wire do_drop=write_beat==0?full:dropping;
     always @(posedge clk)begin
-        if(rst)begin committed<=0;write_beat<=0;dropping<=0;packet_seq<=0;
-            source_samples<=0;overflow_cnt<=0;end
-        else if(s_valid)begin
-            source_samples<=source_samples+8;
-            if(write_beat==0)begin
-                dropping<=full;
-                if(full)overflow_cnt<=overflow_cnt+1'b1;
-                else begin
-                    sample_meta[committed[AW-1:0]]<=source_samples;
-                    packet_meta[committed[AW-1:0]]<=packet_seq;
+        if(rst)begin reserved<=0;committed<=0;write_beat<=0;dropping<=0;packet_seq<=0;
+            source_samples<=0;overflow_cnt<=0;
+            uram_we<=1'b0;uram_commit<=1'b0;uram_waddr<=0;uram_wdata<=0;end
+        else begin
+            uram_we<=s_valid&&!do_drop;
+            uram_commit<=s_valid&&!dropping&&(write_beat==8'd254);
+            if(s_valid)begin
+                uram_waddr<={reserved[AW-1:0],write_beat};
+                uram_wdata<=s_data;
+                source_samples<=source_samples+8;
+                if(write_beat==0)begin
+                    dropping<=full;
+                    if(full)overflow_cnt<=overflow_cnt+1'b1;
+                    else begin
+                        sample_meta[reserved[AW-1:0]]<=source_samples;
+                        packet_meta[reserved[AW-1:0]]<=packet_seq;
+                    end
                 end
-            end
 
-            if(write_beat==254)begin
-                write_beat<=0;packet_seq<=packet_seq+1'b1;
-                if(!dropping)committed<=committed+1'b1;
-            end else write_beat<=write_beat+1'b1;
+                if(write_beat==254)begin
+                    write_beat<=0;packet_seq<=packet_seq+1'b1;
+                    if(!dropping)reserved<=reserved+1'b1;
+                end else write_beat<=write_beat+1'b1;
+            end
+            if(uram_commit)committed<=committed+1'b1;
         end
     end
     // The URAM read port runs continuously. A tagged two-cycle read pipeline
@@ -65,8 +77,8 @@ module stream_rx_packet_fifo #(parameter PACKET_SLOTS=128)(
         .READ_LATENCY_B(2),.WRITE_MODE_B("read_first"),.USE_MEM_INIT(0),
         .ECC_MODE("no_ecc"),.SIM_ASSERT_CHK(1)) payload_memory(
         .clka(clk),.clkb(clk),.ena(1'b1),.enb(1'b1),.regceb(1'b1),
-        .wea(s_valid&&!do_drop&&!rst),.addra({committed[AW-1:0],write_beat}),
-        .dina(s_data),.addrb({released[AW-1:0],read_beat[7:0]}),.doutb(ram_data),
+        .wea(uram_we),.addra(uram_waddr),
+        .dina(uram_wdata),.addrb({released[AW-1:0],read_beat[7:0]}),.doutb(ram_data),
         .rstb(1'b0),.sleep(1'b0),.injectsbiterra(1'b0),.injectdbiterra(1'b0));
     always @(posedge clk)begin
         if(rst)begin

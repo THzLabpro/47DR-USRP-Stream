@@ -176,9 +176,12 @@ def main():
     for lane in ['00','01','10','11','20','21','30','31']:
         body += f"    assign m{lane}_axis_tready=1'b1;\n"
     body += instance('system_wrapper', 'ps_rf_i', bd)
-    body += '''    wire dci_locked,ddr_sys_rst;
+    body += '''    wire dci_locked,dci_locked_ref;
+    reg ddr_sys_rst=1'b1;
     DCIRESET dci_reset_i(.RST(power_on_reset),.LOCKED(dci_locked));
-    assign ddr_sys_rst=power_on_reset||!dci_locked;
+    xpm_cdc_single #(.DEST_SYNC_FF(3),.SRC_INPUT_REG(0)) dci_lock_cdc_i(
+        .src_clk(1'b0),.src_in(dci_locked),.dest_clk(reference_clock),.dest_out(dci_locked_ref));
+    always @(posedge reference_clock)ddr_sys_rst<=power_on_reset||!dci_locked_ref;
 '''
     match = re.search(r'    pl_ddr4 memory_i\((.*?)\n    \);', ddr, re.S)
     memory_connections = match[1].replace('.dbg_clk(dbg_clk)', '.dbg_clk()').replace('.dbg_bus(dbg_bus)', '.dbg_bus()')

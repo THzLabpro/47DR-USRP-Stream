@@ -1,0 +1,240 @@
+# 47DR 连续流式复数收发底座
+
+本工程为第一期独立离线开发工程，使用 QSFP2 40GbE、2 GiB PL DDR4 和 RFDC 成对复数通路。现役工程、上位机和既有发布文件保持原位。开始修改前阅读 [工程约定](AGENTS.md)。
+
+## 当前进展
+
+完整系统已完成 Vivado 2025.2 综合、布局布线和离线签核，PS 初始化固件已使用最终路由 XSA 在 Vitis 2025.2 中重新编译。签核采用 9 处精确定点的 RFDC 厂商 IP 跨时钟域（CDC）豁免，仍有下文列出的 Warning。所有测试均在本机执行，未连接 PC1、JTAG 服务或真实板卡，当前结果不包含实板可用性、持续吞吐或射频性能验收。
+
+| 检查对象 | 当前结果 | 证据 |
+| --- | --- | --- |
+| C/C++ 动态库及压测工具 | 编译通过 | [构建日志](reports/host_build.log) |
+| C/C++ 单元测试 | 18 项通过 | [测试日志](reports/native_test.log) |
+| Python 模型、NumPy 接口和控制客户端 | 19 项通过 | [测试日志](reports/python_tests.log) |
+| UDP 控制客户端 | 3 项本机测试通过，已包含在上述 Python 19 项中 | [测试日志](reports/control_client_test.log) |
+| MATLAB 接口 | 20 块、40,800 样点逐点一致 | [测试日志](reports/matlab_test.log) |
+| 软件协议模拟器长测 | 计数器、伪随机序列、单音各连续生产 60 秒后排空 | [结构化结果](reports/host/summary.json) |
+| 完整 RTL 回归 | 18 项通过 | [回归日志](reports/rtl_test_summary.log) |
+| DDR 控制器独立组件 | 已完成布局布线，范围仅限 DDR 组件 | [组件指标](reports/ddr_component/metrics.txt) |
+| 完整系统 Vivado 签核 | WNS +0.004 ns、WHS +0.010 ns、WPWS +0.039 ns，DRC Error 0，豁免后 Critical CDC 0 | [整机指标](reports/system/metrics.txt) |
+| Vitis PS 初始化固件 | 最终路由 XSA 对应的 BSP 和 ELF 编译通过 | [构建日志](reports/firmware_build_console.log) |
+| 现役文件 SHA-256 核对 | 25,686 个文件全部一致 | [核对结果](reports/baseline_verification.json) |
+
+发布文件见 [v3_0_stream 发布说明](../../01_board_release/v3_0_stream/README.md)，包含完整系统位流、XSA、ELF、初始化及恢复脚本、签核报告和 SHA-256 清单。已独立核对清单中的 31 个文件，XSA 内嵌位流及 PS 初始化脚本与独立文件一致。新系统及五种旧版恢复目标的 `-check-only` 均通过，全程未打开硬件连接，见 [脚本检查日志](reports/programmer_test.log)。电脑端使用 [动态库](build/host/usrp47dr_stream.dll)、[C/C++ 头文件](host/include/usrp47dr_stream.h)、[Python 封装](host/python/usrp47dr.py)、[MATLAB 封装](host/matlab/Usr47drStream.m)、[协议模拟器](host/python/protocol_simulator.py) 和 [压测工具](build/host/stream_bench.exe)。
+
+软件长测的正常计数器、伪随机序列、单音分别比较 509,765,400、508,206,840、509,628,720 个复数样点，比较错误、主机队列丢包、接收序号缺口和 U/O/S 告警均为零。1 MiB 软件环形缓冲分别跨越 1,944、1,938、1,944 圈。缺包测试得到 11 个序号事件和 11,220 个错误 64 位字，乱序测试得到 22 个序号事件和 11,220 个错误 64 位字，均与注入数量一致。另用有节拍的模拟器验证连续测量区间内零错误，并故意降低生产速率，确认工具会因欠载、样点错误和 U 标志返回失败。欠载在间歇恢复后会重新计数，次数随本机调度变化，不能预设为一次。这些结果证明本机协议与软件路径的行为，未验证真实网卡、DDR4 带宽或射频性能。
+
+单音软件检查得到 SINAD 约 82.65 dB、最大相邻样点相位步进误差 0.000077470 rad。这是固定点软件波形及浮点分析算法的结果，不能用于声明 RFDC、模拟链路或无线链路性能。
+
+RTL 回归覆盖环形地址回绕、突发抖动、下游暂停接收、缺包与乱序、补零与停流、欠载及整包溢出恢复、半带参考模型、I/Q 配对、控制邮箱、流控状态包和两种 MAC 数据通路。`tb_stream_axi_ring` 用 4 KiB 环验证 32 圈回绕及满缓冲阻塞 16 拍后的恢复，共比较 32,768 个样点。`tb_stream_axi_ring_capacity` 使用实际 31 位地址宽度，将空环指针置于 2 GiB 地址空间末尾 4 KiB，再用稀疏行为存储器验证跨界 AXI 地址和 32,768 个样点。该测试不遍历完整 2 GiB 存储，也不验证 MIG 校准。四时钟域集成测试 `tb_stream_fabric` 覆盖缺包和乱序，逐点比较 32,640 个样点，小环回绕 15 圈。
+
+## 目录与入口
+
+| 目录 | 内容 |
+| --- | --- |
+| `rtl/` | 数据通路、DDR4 环形缓冲、自检、流控、半带滤波和顶层 |
+| `rtl/eth/` | 本工程独立的网络协议栈及 AMD MAC 封装 |
+| `constraints/` | DDR4、QSFP2、板载参考钟与 SYSREF 约束 |
+| `reference/system/` | 本地只读参考工程的 BD 结构副本 |
+| `ip/` | 本工程 IP 配置，生成路径限定在本工程内 |
+| `sim/` | 自检式 xsim 测试台 |
+| `host/` | C ABI、C++ 实现、Python/MATLAB 接口、模拟器和测试 |
+| `software/` | 新 PS 初始化与通用邮箱源码 |
+| `scripts/` | 源码生成、构建、测试与现役文件校验入口 |
+| `build/` | 可追溯构建产物、IP 生成物及可复用缓存 |
+| `reports/` | 实际日志、结构化结果和签核报告 |
+
+## 数据通路与时钟
+
+TX 依次经过 UDP 9102、报文与序号检查、异步 FIFO、DDR4 环形缓冲、预充起播、补零及半带插值，送入 RFDC。DDR4 使用 31 位字节地址、256 位 AXI 数据、16 beat 突发，环形地址空间为 2 GiB。起播水位默认 64 MiB。
+
+RX 从 RFDC 的独立 I/Q 输出开始，先按顺序配对，再经过半带抽取和约 1 MiB 的整包 URAM 缓冲，主动发回已建立会话的主机。RX 数据不访问 PL DDR4。缓冲满时按整包丢弃，样点时间轴继续前进并计数。I/Q 配对队列满会停流并保留诊断，防止组件错位后继续输出。
+
+FPGA 内部数字回环在 TX 插值之前取样，在 RX 抽取之后的入口注入，因此能逐样点精确比较。数字回环 FIFO 满时会暂停该检查路径，不能用其结果证明不可暂停的真实 ADC 连续采样性能。
+
+| 时钟域 | 配置频率 | 主要功能 |
+| --- | --- | --- |
+| Ethernet | 312.5 MHz，周期 3.200 ns | 40G MAC、控制、协议头和流控 |
+| DDR UI | 约 300 MHz，由 MIG 生成 | DDR4 突发读写与自检 |
+| DAC AXIS | 62.5 MHz | 每拍 8 个复数样点，基础 500 MS/s |
+| ADC AXIS | 62.5 MHz | 每拍 8 个复数样点，基础 500 MS/s |
+| PS AXI | 约 100 MHz | 初始化握手与通用邮箱 |
+
+ADC 和 DAC 分别由 RFDC 的 `clk_adc1` 和 `clk_dac2` 输出 78.125 MHz，再由独立混合模式时钟管理器（MMCM）生成 62.5 MHz。板载 200 MHz PL 参考钟不再送入 ADC MMCM。两套数据时钟仍按独立时钟域处理，SYSREF 分别同步。
+
+多位配置和状态通过 XPM 整组握手传递，数据通过异步 FIFO 传递。停流先禁止新 DDR 事务，再等待已接受的读写完成。诊断保持到下一次明确清零或启动。宽 MAC 模式和采样率只能在停流后修改。
+
+RFDC 固定为 ADC/DAC 各 5 GS/s、10 倍抽取/插值、C2C 复数模式及 Fine NCO。活动通道为 Tile 3，对应 DAC6/7 和 ADC6/7。PL 依次提供 500、250、125、62.5 MS/s，62.5 MS/s 是额外的整数档。15 tap 半带系数为 `[-3,0,25,0,-112,0,602,1024,602,0,-112,0,25,0,-3]/2048`，定点输出保留高 14 位。实际模拟端口极性、I/Q 字序和频率响应仍须上板核对。
+
+阶段 A 经过原 64 位 UDP 栈，阶段 B 的宽 MAC 模式在 256 位 Ethernet 帧接口处直接封装、解析 UDP 9102，控制和 ARP 继续走原栈。宽接收通路分级计算 UDP 校验和，最后一拍后等待 6 个 Ethernet 周期再发布整帧，期间由 MAC 帧 FIFO 缓冲后续输入。宽发送通路在接收报文元数据后，用额外两拍计算 IPv4 校验和，再发送报文头。UDP 端点先寄存首拍，再检查协议头，避免 RAM 输出经过协议比较后直接控制同一 RAM 的读取。流入口进一步寄存协议头，再做 64 位序号与补零判断，使 MAC 存储器读路径和序号算术分处不同周期。
+
+独立组件在 3.103 ns 时钟约束下布局布线，接收组件得到 WNS +0.341 ns、WHS +0.043 ns，见 [接收组件报告](reports/mac_rx_timing_routed.rpt)。发送组件得到 WNS +0.506 ns、WHS +0.069 ns，见 [发送组件报告](reports/mac_tx_timing_routed.rpt)。这些结果的范围仅限相应组件。当前宽模式沿用 500 MS/s RFDC 配置，625～1000 MS/s 需要按正式方案先取得实板 DDR4 与主机持续带宽，再冻结相应 RFDC 配置并单独构建，当前未承诺这些速率。
+
+## 网络协议
+
+默认 FPGA 地址为 `192.168.42.2`，MAC 为 `02-47-41-00-00-02`。静态对端绑定默认关闭。控制和 ARP 使用动态缓存。宽模式从合法 HELLO 学习会话对端的 IP/MAC，STOP 或重新启动会清除会话。宽模式要求无 IPv4 选项、无分片，验证 IPv4 校验和及非零 UDP 校验和，合法的 IPv4 零 UDP 校验和可接受。MTU 应设置为 9000。
+
+UDP 9102 使用小端字段。仅支持 `stream_id=0` 和 `sc16`，数据包样点数为 8～2040 且必须为 8 的整数倍。默认每包 2040 个复数样点，每个样点按有符号 16 位 I、16 位 Q 排列，低两位应为零。
+
+| 数据头字节偏移 | 长度 | 字段 |
+| --- | --- | --- |
+| 0 | 2 | `magic=0x4753` |
+| 2 | 1 | `version=1` |
+| 3 | 1 | 类型，TX=1、RX=2、CREDIT_STAT=3、HELLO=4、STOP=5 |
+| 4 | 2 | `stream_id` |
+| 6 | 2 | `nsamples` |
+| 8 | 8 | `pkt_seq` |
+| 16 | 8 | `sample_seq` |
+| 24 | 8 | `format_status`，低 8 位为 1，第 8～10 位为 U/O/S |
+
+数据头为 32 B，HELLO/STOP 只有数据头。CREDIT_STAT 为独立的 48 B 结构，偏移 6 的保留字为零，偏移 8、16、24 分别为已消费样点数、可用 DDR 字节数、DDR 已用字节数，偏移 32、36、40、44 分别为 32 位 U/O/S 计数和快照序号。U 表示 TX 欠载事件，O 表示 RX 整包溢出，S 表示缺包或迟到/乱序错误。流控按主机已发送量减去硬件实际消费量估计在途数据，包含跨域 FIFO 中的数据，不只依据延迟到达的 DDR 水位。
+
+CREDIT_STAT 的时间节拍和已接收 TX 包数节拍可以分别配置，任一到期即触发。DDR 水位进入或离开低水位、高水位区域，以及 U/O/S 计数变化，也会触发状态包。默认时间间隔为 625,000 个 Ethernet 周期、包数间隔为 64 包，低水位 32 MiB、高水位 128 MiB。时间节拍或包数节拍写 0 可单独关闭，水位阈值写 0 关闭对应比较。下游暂停接收时保持当前报文不变，期间的新触发合并为下一份状态快照。
+
+缺包默认补零以保持时间轴，迟到包丢弃，按配置也可遇缺包停流。对样点长度、keep/last 不合法的包会停流。256 位宽模式先保存并验证完整 Ethernet 帧，阶段 A 的流入口发现负载错误前可能已写入部分数据，因此停流后应清零再重启，不支持整包 DDR 回滚。
+
+UDP 9100 沿用 24 B 控制头，格式为 `<HBBIIHHII>`，依次为 magic `0xA7E1`、版本 1、读写操作码、请求序号、字节地址、字数、flags、保留状态、保留字。读操作码为 1，写为 2。响应采用原操作码按位或 `0x80`。使用 [控制客户端](host/python/stream_control.py) 避免手工组包。
+
+## 寄存器
+
+地址按字节计数。除停止请求外，配置修改要求流式通路停止。错误访问返回 AXI SLVERR，客户端将其作为失败报告。
+
+| 地址 | 访问 | 含义 |
+| --- | --- | --- |
+| `0x00` | R | 标识 `0x47535431` |
+| `0x04` | R | ABI `0x00010000` |
+| `0x08` | R | bit0 PS 就绪、bit1 通路忙、bit2 DDR 校准、bit3 停流告警 |
+| `0x0c` | RW | bit0 启动、bit1 数字回环、bit2 遇缺包停流、bit3 清零脉冲 |
+| `0x10` | RW | 0/1/2/3 对应 500/250/125/62.5 MS/s |
+| `0x14` | RW | TX 起播字节水位，32 B 对齐，默认 64 MiB |
+| `0x18` | RW | 静态对端绑定开关，默认 0 |
+| `0x1c` | RW | 静态对端 IPv4 |
+| `0x20/0x24` | RW | 静态对端 MAC 低 32 位/高 16 位 |
+| `0x28` | RW | 0 为阶段 A，1 为 256 位宽 MAC 通路 |
+| `0x2c` | RW | CREDIT_STAT 时间间隔，Ethernet 周期数，默认 625,000，0 关闭 |
+| `0x30/34/38/3c` | R | U/O/S 和 DDR AXI 错误数 |
+| `0x40/44` | R | DDR 已用/可用字节数 |
+| `0x48/4c` | R | 实际消费样点低/高 32 位，先读低位冻结完整值 |
+| `0x50` | R | ADC I/Q 配对队列溢出错误数 |
+| `0x54` | RW | CREDIT_STAT 的 TX 包数间隔，默认 64，0 关闭 |
+| `0x58/5c` | RW | CREDIT_STAT 低/高水位字节数，默认 32/128 MiB，0 关闭对应阈值 |
+| `0x70/74` | RW | PL–PS 通用邮箱参数 |
+| `0x78` | RW | 邮箱命令，序号在高 16 位 |
+| `0x7c` | R | 邮箱完成序号、错误码、存活/忙状态 |
+| `0x80/84` | R | 邮箱返回值 |
+| `0x90` | RW | DDR 自检，bit0 运行请求，bits2:1 为单写1/单读2/同时读写3，写 bit3 清零，读 bit3 为忙 |
+| `0xa0～0xcc` | R | 先读 `0xa0` 冻结 384 位自检计数，按下文顺序读出 |
+
+自检计数依次为 written64、read64、cycles64、window_written64、window_read64、compare_errors32、axi_errors32。窗口为 300,000,000 个 DDR UI 周期，不能未经校准就当作精确一秒。单读要求先完成一整圈写入。同读写模式避免覆盖尚未读完的地址。停止请求会等已接受事务结束，随后才把 MIG 交回流式通路。
+
+## 本机离线复现
+
+以下命令在工程根目录执行。测试模拟器只绑定 `127.0.0.1`。
+
+```powershell
+.\scripts\build_host.ps1
+.\build\host\test_native.exe
+py -3.12 -X utf8 -m unittest discover -s host\tests -p 'test_*.py' -v
+py -3.12 -X utf8 scripts\run_host_tests.py --long
+.\scripts\run_rtl_tests.ps1
+py -3.12 -X utf8 host\python\stream_control.py --dry-run configure --rate 125 --digital-loopback
+```
+
+MATLAB 接口单次写一包再读取的测试需启动一包起播水位的模拟器，两个终端依次执行下面的命令。它只验证 DLL 绑定和数据搬运。
+
+```powershell
+py -3.12 -X utf8 host\python\protocol_simulator.py --port 19104 --watermark 8160 --seconds 180
+& 'D:\Program Files\MATLAB\R2023b\bin\matlab.exe' -batch "addpath('host/tests');test_matlab"
+```
+
+Python NumPy 数组为 DLL 内存的视图，只能在 `tx_block` 或 `rx_block` 的 `with` 块内使用。要保留数据须在块内复制。MATLAB 的 `loadlibrary` 包装会复制样点。每个会话只允许一个应用发送线程和一个应用接收线程，关闭前结束调用和租借。`custom_alloc/custom_free` 成对提供，默认 64 B 对齐分配，不依赖 CUDA。电脑端二进制使用 Windows x64，复制时一并携带 `build/host/libwinpthread-1.dll`。Python 包装需要 NumPy，MATLAB 包装需要可用的 `loadlibrary` C 编译器。
+
+Vivado 和 Vitis 构建入口如下。长构建限制为两个任务并将相关后台进程设为 BelowNormal，IP 生成和复用缓存保存在 `build/`，一次性临时文件放系统 TEMP。
+
+```powershell
+$env:PROCESSOR_ARCHITECTURE='AMD64'
+& 'D:\AMDDesignTools\2025.2\Vivado\bin\vivado.bat' -mode batch -source scripts\create_system.tcl
+py -3.12 -X utf8 scripts\stage_network.py
+py -3.12 -X utf8 scripts\generate_stream_top.py
+& 'D:\AMDDesignTools\2025.2\Vivado\bin\vivado.bat' -mode batch -source scripts\build_stream.tcl
+.\scripts\build_firmware.ps1 -Xsa build\system\rf_usrp_stream_v1.xsa
+py -3.12 -X utf8 scripts\baseline_manifest.py verify
+py -3.12 -X utf8 scripts\package_release.py
+```
+
+MIG 初次建立使用 [IP 配置脚本](scripts/configure_ip.tcl)。现有项目的 IP 缓存可直接复用。仅需恢复已完成路由设计的签核和位流/XSA 导出时，可为 `build_stream.tcl` 增加 `-tclargs export-only`，不用重跑综合及布局布线。`package_release.py` 检查整机签核、最终 XSA/ELF 配对、XSA 内嵌位流与独立位流一致性后生成发布清单。
+
+## 整机签核与限制
+
+签核对象为同时包含阶段 A 和 256 位宽 MAC 通路的 `stream_top`，器件为 `xczu47dr-fsve1156-2-i`。全部 139,456 个可布线网络均已完成路由，路由错误为零，见 [路由报告](reports/system/route_status.rpt)。
+
+| 指标 | 布局布线后结果 | 证据 |
+| --- | --- | --- |
+| 最差建立时间裕量 WNS | +0.004 ns | [完整时序报告](reports/system/timing_routed.rpt) |
+| 最差保持时间裕量 WHS | +0.010 ns | 同上 |
+| 最差脉宽裕量 WPWS | +0.039 ns | 同上 |
+| DRC Error | 0 | [设计规则检查](reports/system/drc_routed.rpt) |
+| Critical CDC | 原始 9 处，精确豁免后 0 处 | [原始报告](reports/system/cdc_routed_raw.rpt)、[豁免后报告](reports/system/cdc_routed.rpt)、[豁免清单](reports/system/waivers.rpt) |
+| 无时钟端点 / 内部未约束端点 | 0 / 0 | [约束覆盖检查](reports/system/timing_checks_routed.rpt) |
+| 总线偏斜最小裕量 | +2.550 ns，26 条路径 | [总线偏斜报告](reports/system/bus_skew.rpt) |
+| LUT / 寄存器 | 49,024（11.53%）/ 52,236（6.14%） | [资源报告](reports/system/utilization_routed.rpt) |
+| BRAM / URAM / DSP | 163.5（15.14%）/ 44（55.00%）/ 525（12.29%） | 同上 |
+
+签核有以下边界，后续实板验证时需一并核对。
+
+- WNS 仅 +0.004 ns，时序余量很小。该结果只对应当前器件、速率等级、IP 配置、约束与已路由设计，修改后须重新构建。
+- 9 处 CDC 豁免由本工程设置。已检查 RFDC 生成源码，其中 8 处 CDC-11 对应各 Tile 独立的 fabric clock-valid `xpm_cdc_single`，另 1 处 CDC-13 对应初始化期间的 MTS FIFO 使能。豁免按精确源、目的引脚绑定，未降低严重等级，依据见 [签核脚本](scripts/signoff.tcl)。这是本工程审查判断，不能理解为原始 CDC 报告没有 Critical 项，也不是厂商对本工程的认证。
+- [方法学报告](reports/system/methodology_routed.rpt) 保留 TIMING-6、TIMING-7 和 TIMING-54 三条 Critical Warning。前两项涉及 `RFADC1_CLK` 与 `clk_pl_0` 之间没有共同主时钟或节点，后一项涉及 MAC 厂商 IP 的作用域时钟约束。尚未用实板验证这些告警所涉及的初始化、时钟和控制路径。
+- DRC 保留 26 条 DCIRST-1 Warning，提示 DDR 的 DCI I/O 未使用 DCIRESET，另有 DSP 流水线等 Warning，均未隐藏。DCI 功能及 DDR 校准需上板确认。
+- SYSREF 输入 `pl_sysref_p`、DDR reset 输出及两个 LED 没有常规 I/O delay，详细端点保留在约束覆盖报告。内部端点全部受约束，不代表这些外部端口已取得板级时序验收。
+
+Vitis 2025.2 已从最终路由 XSA 重新生成 BSP 并编译 `rf_usrp_stream_init.elf`。固件大小为 text 287,120 B、data 9,164 B、bss 95,008 B，原源码编译 Warning 保留在日志中。XSA/ELF 哈希见 [构建配对记录](build/firmware/artifacts.txt)。
+
+## DDR 独立组件证据
+
+[组件报告](reports/ddr_component/) 对应 `ddr_bandwidth_top`，WNS 为 0.117 ns、WHS 为 0.017 ns、WPWS 为 0.039 ns，DRC Error 为 0，Critical CDC 为 0，LUT 为 11,488，寄存器为 14,087。4 个 CDC Warning 来自调试集线器，未修改严重级别。该组件位流与 XSA 只作为离线构建证据保存在 `build/ddr_component/`，不充当完整流式系统发布包。
+
+DDR 几何配置采用 `MT40A512M16HA-083E` 的 8 Gbit x16 结构，两颗并联 32 位，共 2 GiB。板上实拍丝印 D9TBK 对应的完整订货号本轮未独立核实。MIG 采用 DDR4-2400、833 ps，IP 枚举输入周期为 4998 ps，与名义板载 200 MHz 的 5000 ps 相差约 400 ppm。实板参考钟、校准、全容量地址与持续读写带宽均未验证。
+
+## 后续上板验证范围
+
+当前本机任务没有上板授权。取得下一轮授权并确认共板服务空闲后，按正式方案步骤 2 验证 DDR 校准、完整 2 GiB 地址回绕和单写/单读/同时读写带宽，确定阶段 B 的最高配置，再按步骤 5 完成数字回环、模拟电回环及 PC1 主机余量测量。
+
+本机 xsim 使用行为级 AXI 存储器和包模型，未加载真实 DDR4 颗粒模型、MAC 硬核模型或 RFDC 模拟模型。软件模拟器支持按需消费和低速节拍故障注入，未验证 500 MS/s 的硬件实时吞吐。CPU/GPU 加速、sc14 紧凑格式和复杂通信波形处理均未实现，本期接口默认 sc16。
+
+### PC1 现场准备命令
+
+以下命令仅供下一轮已获准的实板测试使用，本轮未执行。先确认共板服务空闲、目标板序列号和当前实际固件版本，并记录网卡 MTU、驱动、套接字缓冲、CPU/内存和 GPU 配置。把完整发布目录及电脑端工具放到 PC1 后，在工程根目录执行本地依赖检查。
+
+```powershell
+& 'D:\AMDDesignTools\2025.2\Vitis\bin\xsdb.bat' ..\..\01_board_release\v3_0_stream\program_stream.tcl -check-only
+& 'D:\AMDDesignTools\2025.2\Vitis\bin\xsdb.bat' ..\..\01_board_release\v3_0_stream\restore_current.tcl -version '<测试前实际版本>' -check-only
+```
+
+确认现场授权后，使用所选板卡的真实序列号下载。脚本只下载易失性固件，不写 Flash，等待 UART 输出 `STREAM READY` 后再访问寄存器。
+
+```powershell
+& 'D:\AMDDesignTools\2025.2\Vitis\bin\xsdb.bat' ..\..\01_board_release\v3_0_stream\program_stream.tcl -jtag_serial '<目标板实际序列号>'
+py -3.12 -X utf8 host\python\stream_control.py --peer 192.168.42.2 status
+py -3.12 -X utf8 host\python\stream_control.py --peer 192.168.42.2 bist clear
+py -3.12 -X utf8 host\python\stream_control.py --peer 192.168.42.2 bist duplex
+py -3.12 -X utf8 host\python\stream_control.py --peer 192.168.42.2 status
+py -3.12 -X utf8 host\python\stream_control.py --peer 192.168.42.2 bist off
+```
+
+步骤 2 的 duplex 检查至少等 `bist_written_bytes` 和 `bist_read_bytes` 都超过 2 GiB，确认全容量地址回绕且比较与 AXI 错误为零，并跨多个窗口计算写、读和合计带宽。单写测试使用 `bist write`，停止并确认已写满整圈后再做 `bist read`。`bist off` 后反复查询状态，直到自检忙位清除。最终采样率须依据此处的真实持续带宽和下一步的主机余量确定。
+
+步骤 5 先做 125 MS/s 数字回环，再依次做 250 和 500 MS/s。每档先停流、清零和配置，启动后用计数器逐点比较至少 60 秒。阶段 B 先在相同采样率加 `--wide` 验证宽 MAC 通路，625～1000 MS/s 另待带宽实测后确定 RFDC 构建。
+
+```powershell
+py -3.12 -X utf8 host\python\stream_control.py --peer 192.168.42.2 configure --rate 125 --digital-loopback
+py -3.12 -X utf8 host\python\stream_control.py --peer 192.168.42.2 start
+.\build\host\stream_bench.exe --ip 192.168.42.2 --port 9102 --mode counter --rate 125000000 --seconds 60 --continuous
+py -3.12 -X utf8 host\python\stream_control.py --peer 192.168.42.2 status
+py -3.12 -X utf8 host\python\stream_control.py --peer 192.168.42.2 stop
+& 'D:\AMDDesignTools\2025.2\Vitis\bin\xsdb.bat' ..\..\01_board_release\v3_0_stream\restore_current.tcl -version '<测试前实际版本>' -jtag_serial '<目标板实际序列号>'
+```
+
+`--continuous` 在主机仍持续供数时截取统计并结束有效测量区间，检查区间内逐点比较、接收块 U/O/S 标志和累计错误计数，随后关闭软件会话。此模式不要求结束时 DDR 与主机发送队列排空，结果字段 `measurement=continuous_window`，`tx_samples` 可以大于 `samples_compared`。它不自动配置或停止 FPGA，仍需执行上面的控制命令停流。默认模式在停止生产后等待所有已提交样点排空，并严格要求样点总数相等及最终 U/O/S 为零，结果字段为 `finite_drain`，适合本机有限数据闭环。真实 DAC 在供数结束后会继续采样，不应使用默认模式的退出结果代表连续运行验收。
+
+模拟电回环需移除数字回环配置、按正式方案接线和设置 NCO，再以 `--mode tone --continuous` 分别记录频率误差、SINAD、镜像抑制和跨包相位。测试结束立即恢复实际现役版本，按该版本原有状态接口核对 PS 就绪、通路停止、无故障以及两板和网卡状态。当前版本没有实板测量结论。

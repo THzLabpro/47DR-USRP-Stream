@@ -1,0 +1,8 @@
+﻿build/
+reports/*_xsim.log
+reports/*_console.log
+reports/*_elaborate.log
+reports/xvlog.log
+*.jou
+*.log
+*.str

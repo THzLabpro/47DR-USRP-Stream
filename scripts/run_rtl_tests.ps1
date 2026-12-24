@@ -1,5 +1,6 @@
 param([string[]]$Tests=@('tb_stream_axi_ring','tb_stream_axi_ring_capacity','tb_stream_ingress','tb_stream_rx','tb_stream_halfband','tb_stream_halfband_reference','tb_stream_aux','tb_stream_rate_chain','tb_stream_loopback','tb_stream_control','tb_stream_endpoint','tb_stream_cdc','tb_stream_fabric','tb_stream_mac256','tb_stream_bist','tb_stream_iq_pair','tb_stream_packet_mux','tb_stream_control_drop'))
 $ErrorActionPreference = 'Stop'
+[Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal'
 $root = Split-Path -Parent $PSScriptRoot
 $tools = 'D:\AMDDesignTools\2025.2\Vivado\bin'
 $env:PROCESSOR_ARCHITECTURE = 'AMD64'

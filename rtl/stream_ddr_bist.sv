@@ -2,7 +2,8 @@
 `default_nettype none
 // Non-destructive mode changes require idle. Address-derived words repeat on
 // physical wrap. Read-only verification therefore follows a full write pass.
-module stream_ddr_bist #(parameter ADDR_WIDTH=31,parameter WINDOW_CYCLES=300000000)(
+module stream_ddr_bist #(parameter ADDR_WIDTH=31,parameter WINDOW_CYCLES=300000000,
+    parameter BURST_BEATS=128,parameter MAX_OUTSTANDING=8,parameter READ_OFFSET_BYTES=65536)(
     input wire clk,input wire rst,input wire enable,input wire clear,input wire calibrated,input wire [1:0] mode,
     output wire idle,output reg [63:0] written_bytes=0,read_bytes=0,cycles=0,
     output reg [63:0] window_written_bytes=0,window_read_bytes=0,
@@ -19,55 +20,109 @@ module stream_ddr_bist #(parameter ADDR_WIDTH=31,parameter WINDOW_CYCLES=3000000
     input wire [255:0] axi_rdata,input wire [1:0] axi_rresp,
     input wire axi_rlast,axi_rvalid,output wire axi_rready
 );
-    reg [1:0] ws=0,rs=0;reg [3:0] wi=0,ri=0;
-    reg [ADDR_WIDTH-1:0] write_address=0,read_address=0;
-    reg [63:0] committed=0,reserved=0;
-    reg [31:0] window_count=0;reg [63:0] old_written=0,old_read=0;
+    localparam QW=$clog2(MAX_OUTSTANDING),CW=$clog2(MAX_OUTSTANDING+1);
     localparam [63:0] CAPACITY=64'd1<<ADDR_WIDTH;
-    assign idle=ws==0&&rs==0;
-    assign axi_awaddr=write_address;assign axi_awlen=15;assign axi_awsize=5;assign axi_awburst=1;
-    assign axi_awvalid=ws==1;assign axi_wstrb=32'hffffffff;assign axi_wlast=wi==15;
-    assign axi_wvalid=ws==2;assign axi_bready=ws==3;
-    assign axi_araddr=read_address;assign axi_arlen=15;assign axi_arsize=5;assign axi_arburst=1;
-    assign axi_arvalid=rs==1;assign axi_rready=rs==2;
-    wire [63:0] write_word=(write_address+{wi,5'b00000})>>3;
-    wire [63:0] read_word=(read_address+{ri,5'b00000})>>3;
+    reg [63:0] issued_write=0,committed=0,reserved=0;
+    reg [ADDR_WIDTH-1:0] write_address=0,read_address=0;
+    reg [7:0] wlens[0:MAX_OUTSTANDING-1],rlens[0:MAX_OUTSTANDING-1];
+    reg [QW-1:0] wt=0,wh=0,bh=0,rt=0,rh=0;
+    reg [CW-1:0] outstanding_w=0,pending_w=0,outstanding_r=0;
+    reg [7:0] wi=0,ri=0,awlength=0,arlength=0;
+    reg awpending=0,arpending=0;
+    reg [ADDR_WIDTH-1:0] awaddress=0,araddress=0;
+    reg [31:0] window_count=0;
+    reg [63:0] old_written=0,old_read=0;
+    integer wchosen,rchosen;
+    always_comb begin
+        wchosen=BURST_BEATS;
+        if(128-((issued_write>>5)&127)<wchosen)wchosen=128-((issued_write>>5)&127);
+        if((CAPACITY-(issued_write&(CAPACITY-1)))/32<wchosen)
+            wchosen=(CAPACITY-(issued_write&(CAPACITY-1)))/32;
+        rchosen=BURST_BEATS;
+        if(128-((reserved>>5)&127)<rchosen)rchosen=128-((reserved>>5)&127);
+        if((CAPACITY-(reserved&(CAPACITY-1)))/32<rchosen)
+            rchosen=(CAPACITY-(reserved&(CAPACITY-1)))/32;
+    end
+    assign axi_awaddr=awaddress;assign axi_awlen=awlength-1'b1;
+    assign axi_awsize=5;assign axi_awburst=1;assign axi_awvalid=awpending;
+    assign axi_wstrb=32'hffffffff;assign axi_wlast=wi==wlens[wh]-1;
+    assign axi_wvalid=pending_w!=0;assign axi_bready=outstanding_w!=0;
+    assign axi_araddr=araddress;assign axi_arlen=arlength-1'b1;
+    assign axi_arsize=5;assign axi_arburst=1;assign axi_arvalid=arpending;
+    assign axi_rready=outstanding_r!=0;
+    wire [63:0] write_word={1'b0,write_address}>>3;
+    wire [63:0] read_word={1'b0,read_address}>>3;
     assign axi_wdata={write_word+64'd3,write_word+64'd2,write_word+64'd1,write_word};
-    wire compare_fault=axi_rvalid&&axi_rready&&axi_rdata!=={read_word+64'd3,read_word+64'd2,read_word+64'd1,read_word};
-    wire b_fault=axi_bvalid&&axi_bready&&axi_bresp!=0;
-    wire r_fault=axi_rvalid&&axi_rready&&(axi_rresp!=0||axi_rlast!=(ri==15));
+    wire awfire=axi_awvalid&&axi_awready,bfire=axi_bvalid&&axi_bready;
+    wire wfire=axi_wvalid&&axi_wready,wfinish=wfire&&axi_wlast;
+    wire arfire=axi_arvalid&&axi_arready,rfire=axi_rvalid&&axi_rready;
+    wire rfinish=rfire&&(ri==rlens[rh]-1);
+    wire b_fault=bfire&&axi_bresp!=0;
+    wire r_fault=rfire&&(axi_rresp!=0||axi_rlast!=(ri==rlens[rh]-1));
+    reg [255:0] compare_data=0,compare_expected=0;
+    reg [1:0] compare_valid=0;
+    reg [3:0] compare_segments=0;
+    // MIG -> input registers -> four 64-bit comparisons -> event counter.
+    genvar segment;
+    generate for(segment=0;segment<4;segment=segment+1)begin:compare_pipe
+        always @(posedge clk)compare_segments[segment]<=
+            compare_data[segment*64+:64]!==compare_expected[segment*64+:64];
+    end endgenerate
+    assign idle=!awpending&&!arpending&&(outstanding_w==0)&&(pending_w==0)&&
+                (outstanding_r==0)&&(compare_valid==0);
     always @(posedge clk)begin
         if(rst||(clear&&idle&&!enable))begin
-            ws<=0;rs<=0;wi<=0;ri<=0;write_address<=0;read_address<=0;committed<=0;reserved<=0;
+            issued_write<=0;committed<=0;reserved<=0;write_address<=0;read_address<=0;
+            wt<=0;wh<=0;bh<=0;rt<=0;rh<=0;outstanding_w<=0;pending_w<=0;outstanding_r<=0;
+            wi<=0;ri<=0;awpending<=0;arpending<=0;awaddress<=0;araddress<=0;awlength<=0;arlength<=0;
             written_bytes<=0;read_bytes<=0;cycles<=0;window_written_bytes<=0;window_read_bytes<=0;
-            compare_errors<=0;axi_errors<=0;window_count<=0;old_written<=0;old_read<=0;
+            compare_errors<=0;axi_errors<=0;window_count<=0;old_written<=0;old_read<=0;compare_valid<=0;
         end else begin
-            if(enable)cycles<=cycles+1'b1;
-            if(compare_fault)compare_errors<=compare_errors+1'b1;
+            compare_valid<={compare_valid[0],rfire};
+            if(rfire)begin
+                compare_data<=axi_rdata;
+                compare_expected<={read_word+64'd3,read_word+64'd2,read_word+64'd1,read_word};
+            end
+            if(compare_valid[1]&&(|compare_segments))compare_errors<=compare_errors+1'b1;
             if(b_fault||r_fault)axi_errors<=axi_errors+b_fault+r_fault;
             if(enable)begin
+                cycles<=cycles+1'b1;
                 if(window_count==WINDOW_CYCLES-1)begin
                     window_count<=0;window_written_bytes<=written_bytes-old_written;window_read_bytes<=read_bytes-old_read;
                     old_written<=written_bytes;old_read<=read_bytes;
                 end else window_count<=window_count+1'b1;
             end
-            case(ws)
-                0:if(enable&&calibrated&&mode[0]&&(mode!=3||committed-read_bytes<=CAPACITY-512))begin wi<=0;ws<=1;end
-                1:if(axi_awready)ws<=2;
-                2:if(axi_wready)begin
-                    written_bytes<=written_bytes+32;wi<=wi+1'b1;
-                    if(wi==15)ws<=3;
-                end
-                3:if(axi_bvalid)begin write_address<=write_address+512;committed<=committed+512;ws<=0;end
-            endcase
-            case(rs)
-                0:if(enable&&calibrated&&mode[1]&&(mode!=3||committed-reserved>=512))begin ri<=0;rs<=1;end
-                1:if(axi_arready)begin rs<=2;reserved<=reserved+512;end
-                2:if(axi_rvalid)begin
-                    read_bytes<=read_bytes+32;ri<=ri+1'b1;
-                    if(axi_rlast||ri==15)begin read_address<=read_address+512;rs<=0;end
-                end
-            endcase
+            if(!awpending&&enable&&calibrated&&mode[0]&&(outstanding_w<MAX_OUTSTANDING)&&
+               (mode!=3||issued_write-read_bytes+wchosen*32<=CAPACITY))begin
+                awpending<=1;awaddress<=issued_write[ADDR_WIDTH-1:0];awlength<=wchosen;
+            end
+            if(awfire)begin
+                awpending<=0;issued_write<=issued_write+awlength*32;
+                wlens[wt]<=awlength;wt<=(wt==MAX_OUTSTANDING-1)?0:wt+1'b1;
+            end
+            outstanding_w<=outstanding_w+awfire-bfire;
+            pending_w<=pending_w+awfire-wfinish;
+            if(wfire)begin
+                written_bytes<=written_bytes+32;write_address<=write_address+32;
+                if(wfinish)begin wi<=0;wh<=(wh==MAX_OUTSTANDING-1)?0:wh+1'b1;end
+                else wi<=wi+1'b1;
+            end
+            if(bfire)begin committed<=committed+wlens[bh]*32;bh<=(bh==MAX_OUTSTANDING-1)?0:bh+1'b1;end
+            // Keep a committed lead window throughout duplex operation.
+            if(!arpending&&enable&&calibrated&&mode[1]&&(outstanding_r<MAX_OUTSTANDING)&&
+               (mode!=3||committed-reserved>=READ_OFFSET_BYTES+rchosen*32))begin
+                arpending<=1;araddress<=reserved[ADDR_WIDTH-1:0];arlength<=rchosen;
+            end
+            if(arfire)begin
+                arpending<=0;reserved<=reserved+arlength*32;
+                rlens[rt]<=arlength;rt<=(rt==MAX_OUTSTANDING-1)?0:rt+1'b1;
+            end
+            outstanding_r<=outstanding_r+arfire-rfinish;
+            if(rfire)begin
+                read_bytes<=read_bytes+32;read_address<=read_address+32;
+                if(rfinish)begin ri<=0;rh<=(rh==MAX_OUTSTANDING-1)?0:rh+1'b1;end
+                else ri<=ri+1'b1;
+            end
         end
     end
 endmodule

@@ -7,6 +7,7 @@ module stream_fabric #(parameter ADDR_WIDTH=31,parameter RX_SLOTS=128)(
     input wire eth_clk,input wire eth_rst,input wire ddr_clk,input wire ddr_rst,
     input wire dac_clk,input wire adc_clk,input wire rf_rst,input wire adc_rst,input wire calibrated,
     input wire enable,input wire clear_stream,input wire stop_request,
+    input wire tx_enable=1'b1,input wire rx_enable=1'b1,
     input wire digital_loopback,input wire stop_on_gap,input wire [1:0] rate_mode,
     input wire [31:0] start_watermark,
     input wire [255:0] tx_data,input wire [31:0] tx_keep,input wire tx_valid,
@@ -38,19 +39,20 @@ module stream_fabric #(parameter ADDR_WIDTH=31,parameter RX_SLOTS=128)(
     wire ingress_halted;
     reg pipeline_arst=1;
     always @(posedge eth_clk)pipeline_arst<=eth_rst||state==RESET;
-    wire eth_pipe_rst,ddr_pipe_rst,dac_pipe_rst,adc_pipe_rst;
+    wire eth_pipe_rst;
+    reg ddr_pipe_rst=1'b1,dac_pipe_rst=1'b1,adc_pipe_rst=1'b1;
     wire ddr_request_rst,dac_request_rst,adc_request_rst;
     stream_reset_sync er(.clk(eth_clk),.arst(pipeline_arst),.rst(eth_pipe_rst));
     stream_reset_sync dr(.clk(ddr_clk),.arst(pipeline_arst),.rst(ddr_request_rst));
     stream_reset_sync tr(.clk(dac_clk),.arst(pipeline_arst),.rst(dac_request_rst));
     stream_reset_sync rr(.clk(adc_clk),.arst(pipeline_arst),.rst(adc_request_rst));
     // Local reset inputs already belong to their destination clock domains.
-    assign ddr_pipe_rst=ddr_request_rst||ddr_rst;
-    assign dac_pipe_rst=dac_request_rst||rf_rst;
-    assign adc_pipe_rst=adc_request_rst||adc_rst;
+    always @(posedge ddr_clk)ddr_pipe_rst<=ddr_request_rst||ddr_rst;
+    always @(posedge dac_clk)dac_pipe_rst<=dac_request_rst||rf_rst;
+    always @(posedge adc_clk)adc_pipe_rst<=adc_request_rst||adc_rst;
     assign armed=state==ACTIVE&&!stopped_by_peer;
     assign busy=state!=STOPPED;
-    assign running=state==ACTIVE&&ring_state_eth[2];
+    assign running=state==ACTIVE&&(!tx_enable||ring_state_eth[2]);
     assign halted=ingress_halted||stopped_by_peer;
     always @(posedge eth_clk)begin
         if(eth_rst)begin state<=RESET;reset_cycles<=0;stopped_by_peer<=0;end
@@ -72,25 +74,27 @@ module stream_fabric #(parameter ADDR_WIDTH=31,parameter RX_SLOTS=128)(
     // idle before the stop request crosses the clock domain is insufficient.
     wire [35:0] ddr_config;
     stream_cdc_snapshot #(.WIDTH(36)) cfg_ddr(.src_clk(eth_clk),
-        .src_data({state==ACTIVE,3'b000,start_watermark}),.dest_clk(ddr_clk),.dest_data(ddr_config));
+        .src_data({state==ACTIVE&&tx_enable,3'b000,start_watermark}),.dest_clk(ddr_clk),.dest_data(ddr_config));
     wire ring_enable=ddr_config[35]&&!ddr_pipe_rst;
-    wire [4:0] dac_config,adc_config;
-    wire [4:0] rf_config={running,digital_loopback,rate_mode,armed};
-    stream_cdc_snapshot #(.WIDTH(5)) cfg_dac(.src_clk(eth_clk),.src_data(rf_config),.dest_clk(dac_clk),.dest_data(dac_config));
-    stream_cdc_snapshot #(.WIDTH(5)) cfg_adc(.src_clk(eth_clk),.src_data(rf_config),.dest_clk(adc_clk),.dest_data(adc_config));
+    wire [6:0] dac_config,adc_config;
+    wire [6:0] rf_config={tx_enable,rx_enable,running,digital_loopback,rate_mode,armed};
+    stream_cdc_snapshot #(.WIDTH(7)) cfg_dac(.src_clk(eth_clk),.src_data(rf_config),.dest_clk(dac_clk),.dest_data(dac_config));
+    stream_cdc_snapshot #(.WIDTH(7)) cfg_adc(.src_clk(eth_clk),.src_data(rf_config),.dest_clk(adc_clk),.dest_data(adc_config));
     wire [255:0] ingress_data;wire ingress_valid,ingress_ready,ingress_last;
+    wire ingress_s_ready;
+    assign tx_ready=armed&&tx_enable&&ingress_s_ready;
     wire [31:0] ingress_malformed;wire [63:0] ingress_expected;
     stream_ingress ingress_i(.clk(eth_clk),.rst(eth_pipe_rst),.stop_on_gap(stop_on_gap),
-        .s_data(tx_data),.s_keep(tx_keep),.s_valid(tx_valid&&armed),.s_ready(tx_ready),.s_last(tx_last),
+        .s_data(tx_data),.s_keep(tx_keep),.s_valid(tx_valid&&armed&&tx_enable),.s_ready(ingress_s_ready),.s_last(tx_last),
         .m_data(ingress_data),.m_valid(ingress_valid),.m_ready(ingress_ready),.m_last(ingress_last),
         .seq_err_cnt(seq_err_cnt),.malformed_cnt(ingress_malformed),.halted(ingress_halted),.expected_sample(ingress_expected));
     wire [256:0] ring_input;wire ring_input_valid,ring_input_ready;
-    stream_async_fifo #(.WIDTH(257),.DEPTH(4096)) ingress_cdc(
+    stream_async_fifo #(.WIDTH(257),.DEPTH(4096),.SYNC_RST(1)) ingress_cdc(
         .rst(eth_pipe_rst),.s_clk(eth_clk),.s_data({ingress_last,ingress_data}),
         .s_valid(ingress_valid&&armed),.s_ready(ingress_ready),.m_clk(ddr_clk),
         .m_data(ring_input),.m_valid(ring_input_valid),.m_ready(ring_input_ready));
     wire [255:0] ring_output;wire ring_output_valid,ring_output_ready,ring_running,ring_idle;
-    assign ddr_idle=ring_idle&&!ring_enable;
+    assign ddr_idle=!tx_enable||(ring_idle&&!ring_enable);
     wire [ADDR_WIDTH:0] ring_level,ring_free;
     wire [63:0] ring_consumed;wire [31:0] ring_errors;
     stream_axi_ring #(.ADDR_WIDTH(ADDR_WIDTH)) ring_i(
@@ -115,50 +119,59 @@ module stream_fabric #(parameter ADDR_WIDTH=31,parameter RX_SLOTS=128)(
         .src_data({ring_errors,ring_level32,ring_free32}),.dest_clk(eth_clk),.dest_data(memory_status));
     assign {axi_error_cnt,level_bytes,free_bytes}=memory_status;
     wire [255:0] play_input,play_data;wire play_input_valid,play_input_ready,play_valid,play_ready;
-    stream_async_fifo #(.WIDTH(256),.DEPTH(4096)) playout_cdc(
+    stream_async_fifo #(.WIDTH(256),.DEPTH(4096),.SYNC_RST(1)) playout_cdc(
         .rst(ddr_pipe_rst),.s_clk(ddr_clk),.s_data(ring_output),.s_valid(ring_output_valid),.s_ready(ring_output_ready),
-        .m_clk(dac_clk),.m_data(play_input),.m_valid(play_input_valid),.m_ready(play_input_ready));
+        .m_clk(dac_clk),.m_data(play_input),.m_valid(play_input_valid),.m_ready(play_input_ready),.m_level(play_level));
+    wire [12:0] play_level;
+    reg play_primed=0;
+    always @(posedge dac_clk)begin
+        if(dac_pipe_rst||!dac_config[4]||!dac_config[0]||!dac_config[6])play_primed<=0;
+        else if(play_level>=16)play_primed<=1;
+    end
     wire [63:0] output_timeline,zero_samples;wire [31:0] underflows;
     reg [63:0] real_consumed=0;
     always @(posedge dac_clk)if(dac_pipe_rst)real_consumed<=0;
         else if(play_input_valid&&play_input_ready)real_consumed<=real_consumed+8;
-    stream_playout playout_i(.clk(dac_clk),.rst(dac_pipe_rst),.running(dac_config[4]&&dac_config[0]),
+    stream_playout playout_i(.clk(dac_clk),.rst(dac_pipe_rst),.running(dac_config[4]&&dac_config[0]&&dac_config[6]&&play_primed),
         .s_data(play_input),.s_valid(play_input_valid),.s_ready(play_input_ready),
         .m_data(play_data),.m_valid(play_valid),.m_ready(play_ready),
         .sample_seq(output_timeline),.underflow_cnt(underflows),.zero_samples(zero_samples));
     wire interpolation_ready,loop_ready;
-    assign play_ready=interpolation_ready&&(!dac_config[3]||loop_ready);
+    wire [255:0] interpolated_data;wire interpolated_valid;
+    assign dac_valid=interpolated_valid&&dac_config[4]&&dac_config[0]&&dac_config[6]&&!dac_pipe_rst;
+    // The RFDC hardware latches tdata even when tvalid is low.
+    assign dac_data=dac_valid?interpolated_data:256'd0;
+    assign play_ready=interpolation_ready&&(!dac_config[3]||!dac_config[5]||loop_ready);
     stream_rate_chain #(.INTERPOLATE(1)) tx_rate_i(.clk(dac_clk),.rst(dac_pipe_rst),.mode(dac_config[2:1]),
-        .s_data(play_data),.s_valid(play_valid&&(!dac_config[3]||loop_ready)),.s_ready(interpolation_ready),
-        .m_data(dac_data),.m_valid(dac_valid),.m_ready(dac_ready));
+        .s_data(play_data),.s_valid(play_valid&&(!dac_config[3]||!dac_config[5]||loop_ready)),.s_ready(interpolation_ready),
+        .m_data(interpolated_data),.m_valid(interpolated_valid),.m_ready(dac_ready));
     wire [255:0] loop_data;wire loop_valid;
-    stream_async_fifo #(.WIDTH(256),.DEPTH(1024)) digital_loop_cdc(
-        .rst(dac_pipe_rst),.s_clk(dac_clk),.s_data(play_data),.s_valid(play_valid&&play_ready&&dac_config[3]),
-        .s_ready(loop_ready),.m_clk(adc_clk),.m_data(loop_data),.m_valid(loop_valid),.m_ready(adc_config[3]&&adc_config[0]));
+    stream_async_fifo #(.WIDTH(256),.DEPTH(1024),.SYNC_RST(1)) digital_loop_cdc(
+        .rst(dac_pipe_rst),.s_clk(dac_clk),.s_data(play_data),.s_valid(play_valid&&play_ready&&dac_config[3]&&dac_config[5]),
+        .s_ready(loop_ready),.m_clk(adc_clk),.m_data(loop_data),.m_valid(loop_valid),.m_ready(adc_config[3]&&adc_config[0]&&adc_config[5]));
     wire [255:0] decimated_data;wire decimated_valid,decimator_ready;
     stream_rate_chain #(.INTERPOLATE(0)) rx_rate_i(.clk(adc_clk),.rst(adc_pipe_rst),.mode(adc_config[2:1]),
-        .s_data(adc_data),.s_valid(adc_valid&&adc_config[4]&&adc_config[0]&&!adc_config[3]),.s_ready(decimator_ready),
+        .s_data(adc_data),.s_valid(adc_valid&&adc_config[4]&&adc_config[0]&&adc_config[5]&&!adc_config[3]),.s_ready(decimator_ready),
         .m_data(decimated_data),.m_valid(decimated_valid),.m_ready(1'b1));
-    wire [255:0] packet_data;wire [31:0] packet_keep;wire packet_valid,packet_ready,packet_last;
+    // Keep the non-stallable ADC source separate from packet/network pressure.
+    // eth_clk drains this CDC unconditionally, including whole-packet drops.
+    wire [255:0] adc_rx_data;wire adc_rx_valid,adc_rx_ready;
+    stream_async_fifo #(.WIDTH(256),.DEPTH(1024),.SYNC_RST(1)) adc_rx_cdc(
+        .rst(adc_pipe_rst),.s_clk(adc_clk),.s_data(adc_config[3]?loop_data:decimated_data),
+        .s_valid(adc_config[5]&&(adc_config[3]?(loop_valid&&adc_config[0]):decimated_valid)),
+        .s_ready(adc_rx_ready),.m_clk(eth_clk),.m_data(adc_rx_data),.m_valid(adc_rx_valid),.m_ready(1'b1));
     wire [31:0] overflows;wire [63:0] source_samples;
-    wire [2:0] flags_adc;
-    stream_cdc_snapshot #(.WIDTH(3)) flag_snapshot(.src_clk(eth_clk),
-        .src_data({seq_err_cnt!=0,overflow_cnt!=0,underflow_cnt!=0}),.dest_clk(adc_clk),.dest_data(flags_adc));
-    stream_rx_packet_fifo #(.PACKET_SLOTS(RX_SLOTS)) rx_packet_i(.clk(adc_clk),.rst(adc_pipe_rst),
-        .s_data(adc_config[3]?loop_data:decimated_data),
-        .s_valid(adc_config[3]?(loop_valid&&adc_config[0]):decimated_valid),.status_flags(flags_adc),
-        .m_data(packet_data),.m_keep(packet_keep),.m_valid(packet_valid),.m_ready(packet_ready),.m_last(packet_last),
+    wire packet_valid;
+    stream_rx_packet_fifo #(.PACKET_SLOTS(RX_SLOTS)) rx_packet_i(.clk(eth_clk),.rst(eth_pipe_rst),
+        .s_data(adc_rx_data),.s_valid(adc_rx_valid),
+        .status_flags({seq_err_cnt!=0,overflow_cnt!=0,underflow_cnt!=0}),
+        .m_data(rx_data),.m_keep(rx_keep),.m_valid(packet_valid),.m_ready(rx_ready&&rx_enable),.m_last(rx_last),
         .overflow_cnt(overflows),.occupied_packets(),.source_samples(source_samples));
-    wire [256:0] packet_bus;
-    stream_async_fifo #(.WIDTH(257),.DEPTH(1024)) rx_packet_cdc(
-        .rst(adc_pipe_rst),.s_clk(adc_clk),.s_data({packet_last,packet_data}),.s_valid(packet_valid),.s_ready(packet_ready),
-        .m_clk(eth_clk),.m_data(packet_bus),.m_valid(rx_valid),.m_ready(rx_ready));
-    assign rx_data=packet_bus[255:0];assign rx_last=packet_bus[256];assign rx_keep=32'hffffffff;
+    assign rx_valid=packet_valid&&rx_enable;
+    assign overflow_cnt=overflows;
     wire [95:0] playback_status;
     stream_cdc_snapshot #(.WIDTH(96)) playback_snapshot(.src_clk(dac_clk),
         .src_data({underflows,real_consumed}),.dest_clk(eth_clk),.dest_data(playback_status));
     assign {underflow_cnt,consumed_samples}=playback_status;
-    stream_cdc_snapshot #(.WIDTH(32)) overflow_snapshot(.src_clk(adc_clk),
-        .src_data(overflows),.dest_clk(eth_clk),.dest_data(overflow_cnt));
 endmodule
 `default_nettype wire

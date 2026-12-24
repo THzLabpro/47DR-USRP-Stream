@@ -3,7 +3,8 @@
 // One AXI writer and one AXI reader. AXI INCR bursts never cross 4 KiB or ring end.
 // Input and output share the MIG UI clock. CDC belongs outside this module.
 module stream_axi_ring #(
-    parameter ADDR_WIDTH=31,parameter FIFO_DEPTH=512,parameter BURST_BEATS=16
+    parameter ADDR_WIDTH=31,parameter FIFO_DEPTH=1024,parameter BURST_BEATS=64,
+    parameter MAX_OUTSTANDING=8,parameter FLUSH_CYCLES=64
 )(
     input wire clk,input wire rst,input wire enable,input wire calibrated,
     input wire [ADDR_WIDTH:0] start_watermark_bytes,
@@ -24,119 +25,125 @@ module stream_axi_ring #(
     input wire [255:0] axi_rdata,input wire [1:0] axi_rresp,
     input wire axi_rlast,input wire axi_rvalid,output wire axi_rready
 );
-    localparam BEAT_BITS=ADDR_WIDTH-5;
     localparam [ADDR_WIDTH:0] CAPACITY={1'b1,{ADDR_WIDTH{1'b0}}};
-    // One extra address bit distinguishes full from empty across a ring wrap.
-    // Differences are taken modulo twice the capacity. Only the externally
-    // reported consumed-sample total needs an unbounded 64-bit timeline.
+    localparam READ_BURST_BEATS=(FIFO_DEPTH/MAX_OUTSTANDING<BURST_BEATS)?FIFO_DEPTH/MAX_OUTSTANDING:BURST_BEATS;
+    localparam QW=$clog2(MAX_OUTSTANDING);
+    localparam CW=$clog2(MAX_OUTSTANDING+1);
+    // Ring accounting includes buffered, reserved, committed and read data.
     reg [ADDR_WIDTH:0] committed_bytes=0,read_reserved_bytes=0,retired_bytes=0;
-    // Occupancy is bounded by one power-of-two ring. Its top beat-count bit is
-    // the full flag, removing two wide subtractors from the input ready path.
+    reg [ADDR_WIDTH:0] write_reserved_bytes=0;
     reg [ADDR_WIDTH-5:0] occupied_beats=0;
-    wire [256:0] fifo_write_data;
-    wire fifo_write_valid,fifo_write_ready,write_ready;
-    reg [256:0] write_data=0;
-    reg write_valid=0;
-    wire [$clog2(FIFO_DEPTH+1):0] fifo_write_level;
-    wire [$clog2(FIFO_DEPTH+1):0] write_level;
-    wire [$clog2(FIFO_DEPTH+1):0] read_level;
-    wire write_input_ready;
-    wire accept=s_valid&&s_ready;
-    wire retire=m_valid&&m_ready;
+    reg [$clog2(FIFO_DEPTH+1):0] unissued_beats=0;
+    wire accept=s_valid&&s_ready,retire=m_valid&&m_ready;
+    wire write_input_ready,write_valid,write_ready,read_input_ready;
+    wire [255:0] write_data;
+    wire [$clog2(FIFO_DEPTH+1):0] write_level,read_level;
     assign level_bytes={occupied_beats,5'b0};
     assign free_bytes=CAPACITY-level_bytes;
-    assign s_ready=enable&&calibrated&&write_input_ready&&!occupied_beats[ADDR_WIDTH-5];
-    stream_fifo #(.WIDTH(257),.DEPTH(FIFO_DEPTH)) write_fifo(
-        .clk(clk),.rst(rst),.s_data({s_last,s_data}),.s_valid(accept),.s_ready(write_input_ready),
-        .m_data(fifo_write_data),.m_valid(fifo_write_valid),.m_ready(fifo_write_ready),.level(fifo_write_level));
-    // An elastic output register separates block RAM from the MIG write mux.
-    assign fifo_write_ready=!write_valid||write_ready;
-    assign write_level=fifo_write_level+write_valid;
-    always @(posedge clk)begin
-        if(rst)write_valid<=0;
-        else if(fifo_write_ready)begin
-            write_valid<=fifo_write_valid;
-            if(fifo_write_valid)write_data<=fifo_write_data;
-        end
-    end
-    wire read_input_ready;
+    assign s_ready=enable&&calibrated&&!rst&&write_input_ready&&!occupied_beats[ADDR_WIDTH-5];
+    stream_fifo #(.WIDTH(256),.DEPTH(FIFO_DEPTH)) write_fifo(
+        .clk(clk),.rst(rst),.s_data(s_data),.s_valid(accept),.s_ready(write_input_ready),
+        .m_data(write_data),.m_valid(write_valid),.m_ready(write_ready),.level(write_level));
     stream_fifo #(.WIDTH(256),.DEPTH(FIFO_DEPTH)) read_fifo(
         .clk(clk),.rst(rst),.s_data(axi_rdata),.s_valid(axi_rvalid&&axi_rready),.s_ready(read_input_ready),
         .m_data(m_data),.m_valid(m_valid),.m_ready(m_ready),.level(read_level));
-    reg [1:0] ws=0,rs=0;
-    assign idle=ws==0&&rs==0;
-    reg [7:0] wlength=0,windex=0,rlength=0,rindex=0;
-    reg [31:0] packet_ends_in=0,packet_ends_out=0;
-    reg write_fault=0,read_fault=0;
-    wire [BEAT_BITS-1:0] write_beat=committed_bytes[ADDR_WIDTH-1:5];
-    wire [BEAT_BITS-1:0] read_beat=read_reserved_bytes[ADDR_WIDTH-1:5];
+    reg [7:0] write_lengths[0:MAX_OUTSTANDING-1],read_lengths[0:MAX_OUTSTANDING-1];
+    reg [QW-1:0] wt=0,wh=0,bh=0,rt=0,rh=0;
+    reg [CW-1:0] outstanding_w=0,pending_w=0,outstanding_r=0;
+    reg [$clog2(FIFO_DEPTH+1):0] inflight_read_beats=0;
+    reg [7:0] windex=0,rindex=0,awlength=0,arlength=0;
+    reg awpending=0,arpending=0;
+    reg [ADDR_WIDTH-1:0] awaddress=0,araddress=0;
+    reg [$clog2(FLUSH_CYCLES+1)-1:0] idle_cycles=0;
+    wire awfire=axi_awvalid&&axi_awready,bfire=axi_bvalid&&axi_bready;
+    wire wfire=axi_wvalid&&axi_wready,wfinish=wfire&&axi_wlast;
+    wire arfire=axi_arvalid&&axi_arready,rfire=axi_rvalid&&axi_rready;
+    wire rfinish=rfire&&(rindex==read_lengths[rh]-1);
     wire [ADDR_WIDTH:0] readable_bytes=committed_bytes-read_reserved_bytes;
-    reg [ADDR_WIDTH-5:0] readable_beats=0;
-    // Reservation is followed by AR and R states. By the next idle cycle this
-    // snapshot includes the reservation, so its one-cycle delay can only
-    // postpone a newly committed write and cannot reserve the same beat twice.
-    reg [7:0] wchosen,rchosen;
-    always @* begin
-        wchosen=BURST_BEATS;
-        if(write_level<wchosen)wchosen=write_level;
-        if(128-write_beat[6:0]<wchosen)wchosen=128-write_beat[6:0];
-        rchosen=BURST_BEATS;
-        if(readable_beats<rchosen)rchosen=readable_beats;
-        if(128-read_beat[6:0]<rchosen)rchosen=128-read_beat[6:0];
+    wire [ADDR_WIDTH-5:0] readable_beats=readable_bytes[ADDR_WIDTH:5];
+    integer wlimit,rlimit,wchosen,rchosen;
+    always @*begin
+        wlimit=BURST_BEATS;
+        if(128-((write_reserved_bytes>>5)&127)<wlimit)wlimit=128-((write_reserved_bytes>>5)&127);
+        if((CAPACITY-{1'b0,write_reserved_bytes[ADDR_WIDTH-1:0]})/32<wlimit)
+            wlimit=(CAPACITY-{1'b0,write_reserved_bytes[ADDR_WIDTH-1:0]})/32;
+        wchosen=wlimit;if(unissued_beats<wchosen)wchosen=unissued_beats;
+        // Reserve space for all command slots even in small-FIFO test configurations.
+        rlimit=READ_BURST_BEATS;
+        if(128-((read_reserved_bytes>>5)&127)<rlimit)rlimit=128-((read_reserved_bytes>>5)&127);
+        if((CAPACITY-{1'b0,read_reserved_bytes[ADDR_WIDTH-1:0]})/32<rlimit)
+            rlimit=(CAPACITY-{1'b0,read_reserved_bytes[ADDR_WIDTH-1:0]})/32;
+        rchosen=rlimit;if(readable_beats<rchosen)rchosen=readable_beats;
     end
-    assign axi_awaddr=committed_bytes[ADDR_WIDTH-1:0];
-    assign axi_awlen=wlength-1'b1;assign axi_awsize=5;assign axi_awburst=1;
-    assign axi_awvalid=ws==1;
-    assign axi_wdata=write_data[255:0];assign axi_wstrb=32'hffffffff;
-    assign axi_wvalid=ws==2&&write_valid;assign axi_wlast=windex==wlength-1;
-    assign write_ready=ws==2&&axi_wready;
-    assign axi_bready=ws==3;
-    assign axi_araddr=read_reserved_bytes[ADDR_WIDTH-1:0];
-    assign axi_arlen=rlength-1'b1;assign axi_arsize=5;assign axi_arburst=1;
-    assign axi_arvalid=rs==1;
-    assign axi_rready=rs==2&&read_input_ready;
+    assign axi_awaddr=awaddress;assign axi_awlen=awlength-1'b1;
+    assign axi_awsize=5;assign axi_awburst=1;assign axi_awvalid=awpending;
+    assign axi_wdata=write_data;assign axi_wstrb=32'hffffffff;
+    assign axi_wvalid=(pending_w!=0)&&write_valid;
+    assign axi_wlast=windex==write_lengths[wh]-1;
+    assign write_ready=(pending_w!=0)&&axi_wready;
+    assign axi_bready=outstanding_w!=0;
+    assign axi_araddr=araddress;assign axi_arlen=arlength-1'b1;
+    assign axi_arsize=5;assign axi_arburst=1;assign axi_arvalid=arpending;
+    assign axi_rready=(outstanding_r!=0)&&read_input_ready;
+    // Read FIFO contents may remain after STOP. All accepted AXI work and every
+    // accepted write word must finish before ownership can change.
+    assign idle=!awpending&&!arpending&&(outstanding_w==0)&&(pending_w==0)&&
+                (outstanding_r==0)&&(write_level==0)&&(unissued_beats==0);
     always @(posedge clk)begin
         if(rst)begin
-            occupied_beats<=0;committed_bytes<=0;read_reserved_bytes<=0;retired_bytes<=0;
-            consumed_samples<=0;running<=0;ws<=0;rs<=0;wlength<=0;windex<=0;
-            rlength<=0;rindex<=0;packet_ends_in<=0;packet_ends_out<=0;axi_error_cnt<=0;
-            write_fault<=0;read_fault<=0;readable_beats<=0;
+            committed_bytes<=0;read_reserved_bytes<=0;retired_bytes<=0;write_reserved_bytes<=0;
+            occupied_beats<=0;unissued_beats<=0;consumed_samples<=0;running<=0;axi_error_cnt<=0;
+            wt<=0;wh<=0;bh<=0;rt<=0;rh<=0;outstanding_w<=0;pending_w<=0;outstanding_r<=0;
+            inflight_read_beats<=0;windex<=0;rindex<=0;awpending<=0;arpending<=0;
+            awaddress<=0;araddress<=0;awlength<=0;arlength<=0;idle_cycles<=0;
         end else begin
-            readable_beats<=readable_bytes[ADDR_WIDTH:5];
             case({accept,retire})
                 2'b10:occupied_beats<=occupied_beats+1'b1;
                 2'b01:occupied_beats<=occupied_beats-1'b1;
                 default:begin end
             endcase
-            if(accept&&s_last)packet_ends_in<=packet_ends_in+1'b1;
+            unissued_beats<=unissued_beats+accept-(awfire?awlength:0);
+            if(accept||unissued_beats==0)idle_cycles<=0;
+            else if(idle_cycles<FLUSH_CYCLES)idle_cycles<=idle_cycles+1'b1;
             if(retire)begin retired_bytes<=retired_bytes+32;consumed_samples<=consumed_samples+8;end
             if(!enable)running<=0;
-            else if(calibrated && committed_bytes-retired_bytes>=start_watermark_bytes)running<=1;
-            if(write_fault||read_fault)axi_error_cnt<=axi_error_cnt+write_fault+read_fault;
-            write_fault<=0;read_fault<=0;
-            case(ws)
-                0:if(enable&&calibrated&&wchosen>0&&(write_level>=BURST_BEATS||packet_ends_in!=packet_ends_out))begin
-                    wlength<=wchosen;windex<=0;ws<=1;end
-                1:if(axi_awready)ws<=2;
-                2:if(write_valid&&axi_wready)begin
-                    if(write_data[256])packet_ends_out<=packet_ends_out+1'b1;
-                    windex<=windex+1'b1;if(axi_wlast)ws<=3;end
-                3:if(axi_bvalid)begin
-                    committed_bytes<=committed_bytes+wlength*32;
-                    if(axi_bresp!=0)write_fault<=1;
-                    ws<=0;
-                end
-            endcase
-            case(rs)
-                0:if(running&&rchosen>0&&read_level+BURST_BEATS<FIFO_DEPTH)begin
-                    rlength<=rchosen;rindex<=0;rs<=1;end
-                1:if(axi_arready)begin read_reserved_bytes<=read_reserved_bytes+rlength*32;rs<=2;end
-                2:if(axi_rvalid&&axi_rready)begin
-                    if(axi_rresp!=0 || axi_rlast!=(rindex==rlength-1))read_fault<=1;
-                    rindex<=rindex+1'b1;if(rindex==rlength-1)rs<=0;
-                end
-                default:rs<=0;
-            endcase
+            else if(calibrated&&committed_bytes-retired_bytes>=start_watermark_bytes)running<=1;
+            if((bfire&&axi_bresp!=0)||(rfire&&(axi_rresp!=0||axi_rlast!=(rindex==read_lengths[rh]-1))))
+                axi_error_cnt<=axi_error_cnt+(bfire&&axi_bresp!=0)+
+                    (rfire&&(axi_rresp!=0||axi_rlast!=(rindex==read_lengths[rh]-1)));
+            if(!awpending&&calibrated&&(outstanding_w<MAX_OUTSTANDING)&&(wchosen!=0)&&
+               ((unissued_beats>=wlimit)||(idle_cycles==FLUSH_CYCLES)||!enable))begin
+                awpending<=1;awaddress<=write_reserved_bytes[ADDR_WIDTH-1:0];awlength<=wchosen;
+            end
+            if(awfire)begin
+                awpending<=0;write_reserved_bytes<=write_reserved_bytes+awlength*32;
+                write_lengths[wt]<=awlength;wt<=(wt==MAX_OUTSTANDING-1)?0:wt+1'b1;
+            end
+            outstanding_w<=outstanding_w+awfire-bfire;
+            pending_w<=pending_w+awfire-wfinish;
+            if(wfire)begin
+                if(axi_wlast)begin windex<=0;wh<=(wh==MAX_OUTSTANDING-1)?0:wh+1'b1;end
+                else windex<=windex+1'b1;
+            end
+            if(bfire)begin
+                committed_bytes<=committed_bytes+write_lengths[bh]*32;
+                bh<=(bh==MAX_OUTSTANDING-1)?0:bh+1'b1;
+            end
+            if(!arpending&&enable&&running&&calibrated&&(rchosen!=0)&&
+               (outstanding_r<MAX_OUTSTANDING)&&
+               (read_level+inflight_read_beats+rchosen<=FIFO_DEPTH))begin
+                arpending<=1;araddress<=read_reserved_bytes[ADDR_WIDTH-1:0];arlength<=rchosen;
+            end
+            if(arfire)begin
+                arpending<=0;read_reserved_bytes<=read_reserved_bytes+arlength*32;
+                read_lengths[rt]<=arlength;rt<=(rt==MAX_OUTSTANDING-1)?0:rt+1'b1;
+            end
+            outstanding_r<=outstanding_r+arfire-rfinish;
+            inflight_read_beats<=inflight_read_beats+(arfire?arlength:0)-rfire;
+            if(rfire)begin
+                if(rfinish)begin rindex<=0;rh<=(rh==MAX_OUTSTANDING-1)?0:rh+1'b1;end
+                else rindex<=rindex+1'b1;
+            end
         end
     end
 endmodule

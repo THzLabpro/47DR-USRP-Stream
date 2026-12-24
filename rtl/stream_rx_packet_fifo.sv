@@ -11,11 +11,11 @@ module stream_rx_packet_fifo #(parameter PACKET_SLOTS=128)(
     output reg [63:0] source_samples=0
 );
     localparam AW=$clog2(PACKET_SLOTS);
-    (* ram_style="ultra" *) reg [255:0] memory[0:PACKET_SLOTS*256-1];
+
     (* ram_style="distributed" *) reg [63:0] sample_meta[0:PACKET_SLOTS-1];
     (* ram_style="distributed" *) reg [63:0] packet_meta[0:PACKET_SLOTS-1];
     reg [AW:0] committed=0,released=0;
-    reg [7:0] write_beat=0,read_beat=0;
+    reg [7:0] write_beat=0;
     reg dropping=0;
     reg [63:0] packet_seq=0;
     wire full=occupied_packets==PACKET_SLOTS;
@@ -34,42 +34,63 @@ module stream_rx_packet_fifo #(parameter PACKET_SLOTS=128)(
                     packet_meta[committed[AW-1:0]]<=packet_seq;
                 end
             end
-            if(!do_drop)memory[{committed[AW-1:0],write_beat}]<=s_data;
+
             if(write_beat==254)begin
                 write_beat<=0;packet_seq<=packet_seq+1'b1;
                 if(!dropping)committed<=committed+1'b1;
             end else write_beat<=write_beat+1'b1;
         end
     end
-    localparam IDLE=0,HEADER=1,DATA=2,DRAIN=3;
-    reg [1:0] state=IDLE;
-    reg [255:0] data_reg=0,header_reg=0;
-    reg valid_reg=0,last_reg=0;
-    assign m_data=state==HEADER?header_reg:data_reg;
-    assign m_valid=state==HEADER||valid_reg;
+    // The URAM read port runs continuously. A tagged two-cycle read pipeline
+    // feeds an eight-word elastic queue. Neither URAM enable depends on m_ready.
+    wire [255:0] ram_data;
+    reg active=0,header_pending=0;
+    reg [8:0] read_beat=0;
+    reg [255:0] header_reg=0;
+    reg [1:0] read_pending=0;
+    reg [255:0] queue[0:7];
+    reg [2:0] qp=0,qr=0;
+    reg [3:0] queued=0;
+    reg [7:0] delivered=0;
+    wire issue=active&&(read_beat<255)&&(queued+read_pending[0]+read_pending[1]<8);
+    wire pop=active&&!header_pending&&(queued!=0)&&m_ready;
+    assign m_data=header_pending?header_reg:queue[qr];
+    assign m_valid=active&&(header_pending||(queued!=0));
     assign m_keep=32'hffffffff;
-    assign m_last=state!=HEADER&&last_reg;
+    assign m_last=active&&!header_pending&&(delivered==254);
+    xpm_memory_sdpram #(.ADDR_WIDTH_A(AW+8),.ADDR_WIDTH_B(AW+8),
+        .MEMORY_SIZE(PACKET_SLOTS*256*256),.MEMORY_PRIMITIVE("ultra"),
+        .CASCADE_HEIGHT(4),.CLOCKING_MODE("common_clock"),
+        .WRITE_DATA_WIDTH_A(256),.BYTE_WRITE_WIDTH_A(256),.READ_DATA_WIDTH_B(256),
+        .READ_LATENCY_B(2),.WRITE_MODE_B("read_first"),.USE_MEM_INIT(0),
+        .ECC_MODE("no_ecc"),.SIM_ASSERT_CHK(1)) payload_memory(
+        .clka(clk),.clkb(clk),.ena(1'b1),.enb(1'b1),.regceb(1'b1),
+        .wea(s_valid&&!do_drop&&!rst),.addra({committed[AW-1:0],write_beat}),
+        .dina(s_data),.addrb({released[AW-1:0],read_beat[7:0]}),.doutb(ram_data),
+        .rstb(1'b0),.sleep(1'b0),.injectsbiterra(1'b0),.injectdbiterra(1'b0));
     always @(posedge clk)begin
-        if(rst)begin state<=IDLE;released<=0;read_beat<=0;valid_reg<=0;last_reg<=0;end
-        else begin
-            if(valid_reg&&m_ready)begin
-                valid_reg<=0;
-                if(last_reg)begin released<=released+1'b1;state<=IDLE;end
+        if(rst)begin
+            active<=0;header_pending<=0;released<=0;read_beat<=0;
+            read_pending<=0;qp<=0;qr<=0;queued<=0;delivered<=0;
+        end else begin
+            read_pending<={read_pending[0],issue};
+            if(issue)read_beat<=read_beat+1'b1;
+            if(read_pending[1])begin queue[qp]<=ram_data;qp<=qp+1'b1;end
+            if(pop)begin
+                qr<=qr+1'b1;delivered<=delivered+1'b1;
+                if(delivered==254)begin active<=0;released<=released+1'b1;end
             end
-            case(state)
-                IDLE:if(committed!=released)begin
-                    header_reg<={{53'd0,status_flags,8'd1},sample_meta[released[AW-1:0]],
-                        packet_meta[released[AW-1:0]],16'd2040,16'd0,8'd2,8'd1,16'h4753};
-                    state<=HEADER;read_beat<=0;
-                end
-                HEADER:if(m_ready)state<=DATA;
-                DATA:if(!valid_reg||m_ready)begin
-                    data_reg<=memory[{released[AW-1:0],read_beat}];
-                    valid_reg<=1;last_reg<=read_beat==254;read_beat<=read_beat+1'b1;
-                    if(read_beat==254)state<=DRAIN;
-                end
-                DRAIN:begin end
+            case({read_pending[1],pop})
+                2'b10:queued<=queued+1'b1;
+                2'b01:queued<=queued-1'b1;
+                default:begin end
             endcase
+            if(header_pending&&m_ready)header_pending<=0;
+            if(!active&&committed!=released)begin
+                active<=1;header_pending<=1;read_beat<=0;delivered<=0;
+                header_reg<={{53'd0,status_flags,8'd1},sample_meta[released[AW-1:0]],
+                    packet_meta[released[AW-1:0]],16'd2040,16'd0,8'd2,8'd1,16'h4753};
+            end
         end
     end
 endmodule

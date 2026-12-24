@@ -28,7 +28,7 @@ module stream_playout(
                 if(running&&(active||s_valid))begin
                     m_data<=s_valid?s_data:256'd0;
                     data_zero<=!s_valid;
-                end
+                end else m_data<=0;
             end
         end
     end

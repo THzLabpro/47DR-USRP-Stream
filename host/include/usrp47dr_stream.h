@@ -19,6 +19,8 @@ extern "C" {
 #define U47_STATUS_UNDERFLOW 1u
 #define U47_STATUS_OVERFLOW 2u
 #define U47_STATUS_SEQUENCE 4u
+#define U47_STATUS_STALLED 8u
+#define U47_STATUS_CREDIT_TIMEOUT 16u
 #define U47_OK 0
 #define U47_AGAIN 1
 #define U47_INVALID -1

@@ -46,7 +46,7 @@ def load_library(path=None):
 
 
 class Stream:
-    def __init__(self, peer='127.0.0.1', port=19102, queue_blocks=256, target_bytes=128 << 20, library=None):
+    def __init__(self, peer='127.0.0.1', port=9102, queue_blocks=4096, target_bytes=128 << 20, library=None):
         self.lib = load_library(library)
         config = Config()
         self.lib.u47_default_config(C.byref(config))

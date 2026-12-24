@@ -7,7 +7,7 @@ classdef Usr47drStream < handle
     methods
         function obj = Usr47drStream(peer, port, dll)
             if nargin<1, peer='127.0.0.1'; end
-            if nargin<2, port=19102; end
+            if nargin<2, port=9102; end
             if nargin<3
                 root=fileparts(fileparts(fileparts(mfilename('fullpath'))));
                 dll=fullfile(root,'build','host','usrp47dr_stream.dll');
@@ -17,7 +17,7 @@ classdef Usr47drStream < handle
             end
             cfg=libstruct('u47_config');
             cfg.struct_bytes=uint32(72); cfg.abi=uint32(hex2dec('00010000'));
-            cfg.queue_blocks=uint32(256); cfg.socket_bytes=uint32(16*1024*1024);
+            cfg.queue_blocks=uint32(4096); cfg.socket_bytes=uint32(64*1024*1024);
             cfg.tx_cpu=int32(-1); cfg.rx_cpu=int32(-1);
             cfg.peer_ip=peer; cfg.peer_port=uint16(port);
             cfg.target_buffer_bytes=uint64(128*1024*1024);

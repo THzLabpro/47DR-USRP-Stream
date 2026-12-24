@@ -1,6 +1,6 @@
 `timescale 1ns/1ps
 module fabric_case #(parameter TX_ENABLE=1,parameter RX_ENABLE=1)(output reg done=0);
-    reg eth=0,ddr=0,dac=0,adc=0,rst=1,enable=0;
+    reg eth=0,ddr=0,dac=0,adc=0,rst=1,enable=0,stop_request=0,net_tx_idle=1;
     always #1.6 if(!done)eth=~eth;
     always #1.666667 if(!done)ddr=~ddr;
     always #8 if(!done)dac=~dac;
@@ -17,7 +17,7 @@ module fabric_case #(parameter TX_ENABLE=1,parameter RX_ENABLE=1)(output reg don
     wire arvalid,arready,rready;reg rvalid=0,rlast=0;reg [255:0] rdata;
     stream_fabric #(.ADDR_WIDTH(13),.RX_SLOTS(TX_ENABLE?4:128)) dut(
         .eth_clk(eth),.eth_rst(rst),.ddr_clk(ddr),.ddr_rst(rst),.dac_clk(dac),.adc_clk(adc),.rf_rst(rst),.adc_rst(rst),
-        .calibrated(!rst),.tx_enable(1'(TX_ENABLE)),.rx_enable(1'(RX_ENABLE)),.enable(enable),.clear_stream(1'b0),.stop_request(1'b0),
+        .calibrated(!rst),.tx_enable(1'(TX_ENABLE)),.rx_enable(1'(RX_ENABLE)),.enable(enable),.clear_stream(1'b0),.stop_request(stop_request),.net_tx_idle(net_tx_idle),
         .digital_loopback(1'(TX_ENABLE&&RX_ENABLE)),.stop_on_gap(1'b0),.rate_mode(2'd0),.start_watermark(32'd4096),
         .tx_data(tx_data),.tx_keep(32'hffffffff),.tx_valid(tx_valid),.tx_ready(tx_ready),.tx_last(tx_last),
         .rx_data(rx_data),.rx_keep(rx_keep),.rx_valid(rx_valid),.rx_ready(rx_ready),.rx_last(rx_last),
@@ -131,7 +131,9 @@ module fabric_case #(parameter TX_ENABLE=1,parameter RX_ENABLE=1)(output reg don
             if(overflows||underflows||axi_errors||seq_errors||consumed||checked!=2000*255||
                dut.source_samples!=2000*2040)$fatal(1,"RX-only accounting");
         end
-        enable=0;wait(!busy);repeat(128)@(negedge eth);
+        stop_request=1;net_tx_idle=0;repeat(64)@(negedge eth);
+        if(!busy)$fatal(1,"DRAIN released before network idle");
+        net_tx_idle=1;wait(!busy);stop_request=0;enable=0;repeat(128)@(negedge eth);
         if(dac_valid||dac_data!==256'd0||!ddr_idle)$fatal(1,"stopped DAC/DDR");
         $display("FABRIC_CASE_TEST_PASS tx_enable=%0d rx_enable=%0d checked_samples=%0d played_samples=%0d overflow=%0d clocks=4 stopped_dac_zero=1",TX_ENABLE,RX_ENABLE,checked*8,played*8,overflows);
         done=1;

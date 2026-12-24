@@ -6,3 +6,6 @@ reports/xvlog.log
 *.jou
 *.log
 *.str
+
+__pycache__/
+*.pyc

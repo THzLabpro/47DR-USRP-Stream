@@ -323,8 +323,7 @@ module optical_port2_exdes
   assign rxoutclksel_in_0 = {4{3'b101}};    // This value should not be changed as per gtwizard
 
 
-  wire usr_fsm_clk;
-  assign diagnostic_clock = usr_fsm_clk;
+  assign diagnostic_clock = dclk;
   assign protocol_clock = tx_clk_out_0;
   assign protocol_reset = user_tx_reset_0 | user_rx_reset_0;
   assign protocol_tx_reset=user_tx_reset_0;
@@ -355,14 +354,6 @@ module optical_port2_exdes
     end
   end
   
-optical_port1_clk_wiz_0 i_CLK_GEN_0
-   (
-   //// Clock in ports
-    .clk_in1    (dclk), 
-    .clk_out1   (usr_fsm_clk),
-    .reset      (1'b0),
-    .locked     ()
- );
 optical_port2 DUT
 (
   

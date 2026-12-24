@@ -14,6 +14,7 @@ class Control:
     def __init__(self, peer='127.0.0.1', port=9100, timeout=2, dry_run=False):
         self.peer, self.port, self.timeout, self.dry_run = peer, port, timeout, dry_run
         self.sequence = int(time.time_ns() & 0xffffffff) or 1
+        self.mailbox_sequence = int(time.time_ns() & 0xffff) or 1
 
     def transfer(self, address, count, values=None):
         if address % 4 or not 0 < count <= 256:
@@ -58,6 +59,33 @@ class Control:
     def write(self, address, value):
         self.transfer(address, 1, [value])
 
+    def mailbox(self, opcode, arg0=0, arg1=0):
+        """Submit a PS mailbox command and return its two result words."""
+        if not 0 <= opcode <= 0xffff or not 0 <= arg0 <= 0xffffffff or not 0 <= arg1 <= 0xffffffff:
+            raise ValueError('mailbox opcode and arguments must be unsigned 32-bit values')
+        self.mailbox_sequence = (self.mailbox_sequence + 1) & 0xffff
+        if self.mailbox_sequence == 0:
+            self.mailbox_sequence = 1
+        sequence = self.mailbox_sequence
+        command = (sequence << 16) | opcode
+        if self.dry_run:
+            return {'sequence': sequence, 'r0': 0, 'r1': 0, 'error': 0}
+        self.write(0x70, arg0)
+        self.write(0x74, arg1)
+        self.write(0x78, command)
+        deadline = time.monotonic() + self.timeout
+        while True:
+            status = self.read(0x7c)[0]
+            busy = bool(status & 1)
+            done = (status >> 16) & 0xffff
+            error = (status >> 8) & 0xff
+            if not busy and done == sequence:
+                return {'sequence': sequence, 'r0': self.read(0x80)[0],
+                        'r1': self.read(0x84)[0], 'error': error}
+            if time.monotonic() >= deadline:
+                raise TimeoutError('PS mailbox command did not complete')
+            time.sleep(.01)
+
     def stop(self):
         self.write(0x0c, 0)
         if self.dry_run:
@@ -81,6 +109,8 @@ class Control:
                                   'bist_window_written_bytes', 'bist_window_read_bytes')):
             stream[name] = words[i*2] | words[i*2+1] << 32
         stream['bist_compare_errors'], stream['bist_axi_errors'] = words[-2:]
+        stream['malformed_packets'] = self.read(0x60)[0]
+        stream['mac_rx_overflows'] = self.read(0x64)[0]
         return stream
 
 
@@ -99,7 +129,22 @@ def main():
     configure.add_argument('--wide', action='store_true')
     configure.add_argument('--digital-loopback', action='store_true')
     configure.add_argument('--stop-on-gap', action='store_true')
+    direction = configure.add_mutually_exclusive_group()
+    direction.add_argument('--rx-only', action='store_true')
+    direction.add_argument('--tx-only', action='store_true')
     configure.add_argument('--watermark', type=int, default=64 << 20)
+    nco = commands.add_parser('nco')
+    nco.add_argument('action', choices=['get', 'set'])
+    nco.add_argument('target', type=lambda x: int(x, 0))
+    nco.add_argument('freq_khz', nargs='?', type=int)
+    dsa = commands.add_parser('dsa')
+    dsa.add_argument('action', choices=['get', 'set'])
+    dsa.add_argument('channel', type=lambda x: int(x, 0))
+    dsa.add_argument('attenuation', nargs='?', type=int)
+    vop = commands.add_parser('vop')
+    vop.add_argument('action', choices=['get', 'set'])
+    vop.add_argument('channel', type=lambda x: int(x, 0))
+    vop.add_argument('ua', nargs='?', type=int)
     bist = commands.add_parser('bist');bist.add_argument('mode', choices=['off', 'write', 'read', 'duplex', 'clear'])
     args = parser.parse_args()
     control = Control(args.peer, args.port, dry_run=args.dry_run)
@@ -121,12 +166,38 @@ def main():
             parser.error('watermark must be 32-byte aligned within 32..2147483648')
         control.stop()
         flags = int(args.digital_loopback)*2+int(args.stop_on_gap)*4
+        flags |= int(args.rx_only) << 4
+        flags |= int(args.tx_only) << 5
         control.write(0x0c, flags | 8)
         control.write(0x10, ['500', '250', '125', '62.5'].index(args.rate))
         control.write(0x14, args.watermark)
         control.write(0x28, int(args.wide))
         # Leave stream stopped. The separate start command arms HELLO/data.
         control.write(0x0c, flags)
+    elif args.command == 'nco':
+        if args.action == 'get':
+            result = control.mailbox(0x0020, args.target)
+        else:
+            if args.freq_khz is None:
+                parser.error('nco set requires freq_khz')
+            result = control.mailbox(0x0021, args.target, args.freq_khz & 0xffffffff)
+        print(json.dumps(result))
+    elif args.command == 'dsa':
+        if args.action == 'get':
+            result = control.mailbox(0x0022, args.channel)
+        else:
+            if args.attenuation is None:
+                parser.error('dsa set requires attenuation in 0.1 dB units')
+            result = control.mailbox(0x0023, args.channel, args.attenuation)
+        print(json.dumps(result))
+    elif args.command == 'vop':
+        if args.action == 'get':
+            result = control.mailbox(0x0010, args.channel)
+        else:
+            if args.ua is None:
+                parser.error('vop set requires current in microamps')
+            result = control.mailbox(0x0011, args.channel, args.ua)
+        print(json.dumps(result))
     elif args.command == 'bist':
         if args.mode not in ('off', 'clear'):
             control.stop()

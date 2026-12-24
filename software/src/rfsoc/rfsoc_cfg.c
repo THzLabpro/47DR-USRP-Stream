@@ -12,6 +12,7 @@
  */
 #include "rfsoc_cfg.h"
 #include <stdint.h>
+#include <stdlib.h>
 extern volatile uint32_t qmc_debug;
 #include "clkwiz.h"
 #include "platform_drivers.h"
@@ -106,7 +107,7 @@ u32 XRFdc_ChangeNCOFreq(XRFdc *InstancePtr, u32 Type, u32 Tile_Id, u32 Block_Id,
 		return XRFDC_FAILURE;
 	}
 	// Make sure the mixer settings update use the Tile event
-	Mixer_Settings.EventSource = XRFDC_EVNT_SRC_SYSREF;
+	Mixer_Settings.EventSource = XRFDC_EVNT_SRC_TILE;
 	Mixer_Settings.Freq = Freq_set; //unit is MHz
 	Status = XRFdc_SetMixerSettings(InstancePtr, Type, Tile_Id, Block_Id,
 			&Mixer_Settings);
@@ -132,7 +133,7 @@ u32 XRFdc_ChangeNCOPhase(XRFdc *InstancePtr, u32 Type, u32 Tile_Id,
 		return XRFDC_FAILURE;
 	}
 	// Make sure the mixer settings update use the Tile event
-	Mixer_Settings.EventSource = XRFDC_EVNT_SRC_SYSREF;
+	Mixer_Settings.EventSource = XRFDC_EVNT_SRC_TILE;
 	Mixer_Settings.PhaseOffset = Phase_offset; //double -180~180
 	Status = XRFdc_SetMixerSettings(InstancePtr, Type, Tile_Id, Block_Id,
 			&Mixer_Settings);
@@ -411,4 +412,106 @@ u32 change_baseSampleFreq(XRFdc *RFdcInstPtr, uint64_t sample_rate) {
 	Status = qmc_settings(RFdcInstPtr, XRFDC_ADC_TILE);
 #endif
 	return Status;
+}
+
+static u32 awg_nco_block(u32 target, u32 *type, u32 *tile, u32 *block)
+{
+	if (!type || !tile || !block || target > 3U) return MB_BAD_ARG;
+	*tile = 3U;
+	if (target < 2U) {
+		*type = XRFDC_DAC_TILE;
+		*block = target == 0U ? 0U : 2U;
+	} else {
+		*type = XRFDC_ADC_TILE;
+		*block = target - 2U;
+	}
+	return MB_OK;
+}
+
+static int32_t awg_freq_to_khz(double freq_mhz)
+{
+	return (int32_t)(freq_mhz * 1000.0 + (freq_mhz >= 0.0 ? 0.5 : -0.5));
+}
+
+static u32 awg_nco_one_set(XRFdc *dev, u32 type, u32 tile, u32 block,
+		int32_t freq_khz, int32_t *actual_khz, u32 *nyquist)
+{
+	XRFdc_Mixer_Settings mixer;
+	double abs_khz = freq_khz < 0 ? -(double)freq_khz : (double)freq_khz;
+	u32 zone = abs_khz <= 2500000.0 ? 1U : 2U;
+	if (XRFdc_SetNyquistZone(dev, type, tile, block, zone) != XRFDC_SUCCESS ||
+		XRFdc_GetMixerSettings(dev, type, tile, block, &mixer) != XRFDC_SUCCESS)
+		return MB_RFDC_FAIL;
+	mixer.EventSource = XRFDC_EVNT_SRC_TILE;
+	mixer.Freq = (double)freq_khz / 1000.0;
+	if (XRFdc_SetMixerSettings(dev, type, tile, block, &mixer) != XRFDC_SUCCESS ||
+		XRFdc_ResetNCOPhase(dev, type, tile, block) != XRFDC_SUCCESS ||
+		XRFdc_UpdateEvent(dev, type, tile, block, XRFDC_EVENT_MIXER) != XRFDC_SUCCESS ||
+		XRFdc_GetMixerSettings(dev, type, tile, block, &mixer) != XRFDC_SUCCESS)
+		return MB_RFDC_FAIL;
+	*actual_khz = awg_freq_to_khz(mixer.Freq);
+	*nyquist = zone;
+	if (llabs((long long)*actual_khz - (long long)freq_khz) >= 1LL)
+		return MB_VERIFY_FAIL;
+	return MB_OK;
+}
+
+u32 awg_mbox_nco_get(XRFdc *dev, u32 target, int32_t *freq_khz, u32 *nyquist)
+{
+	u32 type, tile, block;
+	XRFdc_Mixer_Settings mixer;
+	u32 rc = awg_nco_block(target, &type, &tile, &block);
+	if (rc != MB_OK || !freq_khz || !nyquist) return MB_BAD_ARG;
+	if (XRFdc_GetMixerSettings(dev, type, tile, block, &mixer) != XRFDC_SUCCESS ||
+		XRFdc_GetNyquistZone(dev, type, tile, block, nyquist) != XRFDC_SUCCESS)
+		return MB_RFDC_FAIL;
+	*freq_khz = awg_freq_to_khz(mixer.Freq);
+	return MB_OK;
+}
+
+u32 awg_mbox_nco_set(XRFdc *dev, u32 target, int32_t freq_khz,
+		int32_t *actual_khz, u32 *nyquist)
+{
+	u32 type, tile, block, rc;
+	int32_t actual;
+	u32 zone;
+	if (target == 0xffU) {
+		static const u32 types[4] = {XRFDC_DAC_TILE, XRFDC_DAC_TILE,
+			XRFDC_ADC_TILE, XRFDC_ADC_TILE};
+		static const u32 blocks[4] = {0U, 2U, 0U, 1U};
+		static const int sign[4] = {1, 1, -1, -1};
+		for (u32 i = 0; i < 4U; ++i) {
+			rc = awg_nco_one_set(dev, types[i], 3U, blocks[i], sign[i] * freq_khz, &actual, &zone);
+			if (rc != MB_OK) return rc;
+			if (i == 0U) { if (actual_khz) *actual_khz = actual; if (nyquist) *nyquist = zone; }
+		}
+		return MB_OK;
+	}
+	rc = awg_nco_block(target, &type, &tile, &block);
+	if (rc != MB_OK || !actual_khz || !nyquist) return MB_BAD_ARG;
+	return awg_nco_one_set(dev, type, tile, block, freq_khz, actual_khz, nyquist);
+}
+
+u32 awg_mbox_dsa_get(XRFdc *dev, u32 channel, u32 *attenuation_tenth_db)
+{
+	XRFdc_DSA_Settings settings;
+	if (channel >= 8U || !attenuation_tenth_db) return MB_BAD_ARG;
+	if (XRFdc_GetDSA(dev, channel / 2U, channel % 2U, &settings) != XRFDC_SUCCESS)
+		return MB_RFDC_FAIL;
+	*attenuation_tenth_db = (u32)(settings.Attenuation * 10.0f + 0.5f);
+	return MB_OK;
+}
+
+u32 awg_mbox_dsa_set(XRFdc *dev, u32 channel, u32 attenuation_tenth_db,
+		u32 *actual_tenth_db)
+{
+	XRFdc_DSA_Settings settings;
+	if (channel >= 8U || attenuation_tenth_db > 270U || !actual_tenth_db) return MB_BAD_ARG;
+	settings.DisableRTS = 1U;
+	settings.Attenuation = (float)attenuation_tenth_db / 10.0f;
+	if (XRFdc_SetDSA(dev, channel / 2U, channel % 2U, &settings) != XRFDC_SUCCESS ||
+		XRFdc_GetDSA(dev, channel / 2U, channel % 2U, &settings) != XRFDC_SUCCESS)
+		return MB_RFDC_FAIL;
+	*actual_tenth_db = (u32)(settings.Attenuation * 10.0f + 0.5f);
+	return *actual_tenth_db == attenuation_tenth_db ? MB_OK : MB_VERIFY_FAIL;
 }

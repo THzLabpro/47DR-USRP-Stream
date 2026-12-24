@@ -27,6 +27,8 @@ module awg_eth_core #(
     output wire [255:0] wide_rx_payload_tdata,output wire [31:0] wide_rx_payload_tkeep,
     output wire wide_rx_payload_tvalid,input wire wide_rx_payload_tready,
     output wire wide_rx_payload_tlast,wide_rx_payload_tuser,
+    output wire [31:0] wide_malformed_cnt,output wire [31:0] mac_rx_overflow_cnt,
+    output wire rx_link_loss,
     input wire wide_tx_hdr_valid,output wire wide_tx_hdr_ready,
     input wire [31:0] wide_tx_dst_ip,input wire [15:0] wide_tx_dst_port,wide_tx_length,
     input wire [255:0] wide_tx_payload_tdata,input wire [31:0] wide_tx_payload_tkeep,
@@ -113,13 +115,16 @@ module awg_eth_core #(
     wire protocol_reset;
     wire protocol_tx_reset,protocol_rx_reset;
     wire management_request_reset,management_eth_reset,receive_eth_reset;
+     reg [31:0] rx_fifo_overflow_count=0;
     reg mac_reset=1'b1;
     reg ethernet_reset=1'b1;
     stream_reset_sync management_reset_i(.clk(management_clock),.arst(sys_reset),.rst(management_request_reset));
     always @(posedge management_clock) mac_reset<=management_request_reset||!management_locked;
     stream_reset_sync management_eth_reset_i(.clk(clk_eth),.arst(mac_reset),.rst(management_eth_reset));
     stream_reset_sync receive_eth_reset_i(.clk(clk_eth),.arst(protocol_rx_reset),.rst(receive_eth_reset));
-    always @(posedge clk_eth) ethernet_reset<=management_eth_reset||receive_eth_reset||protocol_tx_reset;
+     always @(posedge clk_eth) ethernet_reset<=management_eth_reset||protocol_tx_reset;
+     assign mac_rx_overflow_cnt=rx_fifo_overflow_count;
+     assign rx_link_loss=receive_eth_reset;
 
     wire [255:0] mac_rx_tdata;
     wire [31:0] mac_rx_tkeep;
@@ -207,7 +212,7 @@ module awg_eth_core #(
         .FRAME_FIFO(1), .DROP_OVERSIZE_FRAME(1), .DROP_BAD_FRAME(1),
         .DROP_WHEN_FULL(1)
     ) u_rx_frame_fifo (
-        .clk(clk_eth), .rst(rst_eth),
+        .clk(clk_eth), .rst(receive_eth_reset),
         .s_axis_tdata(mac_rx_tdata), .s_axis_tkeep(mac_rx_tkeep),
         .s_axis_tvalid(mac_rx_tvalid), .s_axis_tready(),
         .s_axis_tlast(mac_rx_tlast), .s_axis_tid(8'd0), .s_axis_tdest(8'd0),
@@ -219,6 +224,10 @@ module awg_eth_core #(
         .status_overflow(rx_fifo_overflow), .status_bad_frame(rx_fifo_bad_frame),
         .status_good_frame(rx_fifo_good_frame)
     );
+    always @(posedge clk_eth)begin
+        if(rst_eth)rx_fifo_overflow_count<=0;
+        else if(rx_fifo_overflow)rx_fifo_overflow_count<=rx_fifo_overflow_count+1'b1;
+    end
 
     wire [255:0] legacy_rx_tdata,legacy_tx_tdata,fast_tx_tdata;
     wire [31:0] legacy_rx_tkeep,legacy_tx_tkeep,fast_tx_tkeep;
@@ -236,7 +245,7 @@ module awg_eth_core #(
         .src_port(wide_rx_src_port),.length(wide_rx_length),.m_data(wide_rx_payload_tdata),
         .m_keep(wide_rx_payload_tkeep),.m_valid(wide_rx_payload_tvalid),.m_ready(wide_rx_payload_tready),
         .m_last(wide_rx_payload_tlast),.m_error(wide_rx_payload_tuser),
-        .peer_valid(peer_valid),.peer_ip(peer_ip),.peer_mac(peer_mac),.malformed_cnt());
+        .peer_valid(peer_valid),.peer_ip(peer_ip),.peer_port(),.peer_mac(peer_mac),.malformed_cnt(wide_malformed_cnt));
     stream_mac_udp256_tx #(.LOCAL_MAC(LOCAL_MAC),.LOCAL_IP(LOCAL_IP)) wide_tx_i(
         .clk(clk_eth),.rst(rst_eth),.peer_valid(peer_valid),.peer_ip(peer_ip),.peer_mac(peer_mac),
         .static_enable(static_arp_enable),.static_ip(static_peer_ip),.static_mac(static_peer_mac),

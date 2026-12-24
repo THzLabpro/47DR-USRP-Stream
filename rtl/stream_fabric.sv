@@ -8,6 +8,7 @@ module stream_fabric #(parameter ADDR_WIDTH=31,parameter RX_SLOTS=128)(
     input wire dac_clk,input wire adc_clk,input wire rf_rst,input wire adc_rst,input wire calibrated,
     input wire enable,input wire clear_stream,input wire stop_request,
     input wire tx_enable=1'b1,input wire rx_enable=1'b1,
+    input wire net_tx_idle=1'b1,
     input wire digital_loopback,input wire stop_on_gap,input wire [1:0] rate_mode,
     input wire [31:0] start_watermark,
     input wire [255:0] tx_data,input wire [31:0] tx_keep,input wire tx_valid,
@@ -18,6 +19,7 @@ module stream_fabric #(parameter ADDR_WIDTH=31,parameter RX_SLOTS=128)(
     input wire [255:0] adc_data,input wire adc_valid,
     output wire running,output wire halted,output wire armed,output wire busy,output wire ddr_idle,
     output wire [31:0] underflow_cnt,overflow_cnt,seq_err_cnt,axi_error_cnt,
+    output wire [31:0] malformed_cnt,
     output wire [31:0] level_bytes,free_bytes,output wire [63:0] consumed_samples,
     output wire [ADDR_WIDTH-1:0] axi_awaddr,output wire [7:0] axi_awlen,
     output wire [2:0] axi_awsize,output wire [1:0] axi_awburst,
@@ -39,10 +41,10 @@ module stream_fabric #(parameter ADDR_WIDTH=31,parameter RX_SLOTS=128)(
     wire ingress_halted;
     reg pipeline_arst=1;
     always @(posedge eth_clk)pipeline_arst<=eth_rst||state==RESET;
-    wire eth_pipe_rst;
+    reg eth_pipe_rst=1'b1;
     reg ddr_pipe_rst=1'b1,dac_pipe_rst=1'b1,adc_pipe_rst=1'b1;
     wire ddr_request_rst,dac_request_rst,adc_request_rst;
-    stream_reset_sync er(.clk(eth_clk),.arst(pipeline_arst),.rst(eth_pipe_rst));
+    always @(posedge eth_clk)eth_pipe_rst<=eth_rst||state==RESET;
     stream_reset_sync dr(.clk(ddr_clk),.arst(pipeline_arst),.rst(ddr_request_rst));
     stream_reset_sync tr(.clk(dac_clk),.arst(pipeline_arst),.rst(dac_request_rst));
     stream_reset_sync rr(.clk(adc_clk),.arst(pipeline_arst),.rst(adc_request_rst));
@@ -66,7 +68,7 @@ module stream_fabric #(parameter ADDR_WIDTH=31,parameter RX_SLOTS=128)(
                 end
                 STOPPED:if(clear_stream||(enable&&!stopped_by_peer))begin state<=RESET;reset_cycles<=0;end
                 ACTIVE:if(!enable||stop_request||stopped_by_peer||ingress_halted)state<=DRAIN;
-                DRAIN:if(ring_state_eth[1:0]==2'b01)state<=STOPPED;
+                DRAIN:if(ring_state_eth[1:0]==2'b01&&net_tx_idle)state<=STOPPED;
             endcase
         end
     end
@@ -84,14 +86,22 @@ module stream_fabric #(parameter ADDR_WIDTH=31,parameter RX_SLOTS=128)(
     wire ingress_s_ready;
     assign tx_ready=armed&&tx_enable&&ingress_s_ready;
     wire [31:0] ingress_malformed;wire [63:0] ingress_expected;
+    assign malformed_cnt=ingress_malformed;
     stream_ingress ingress_i(.clk(eth_clk),.rst(eth_pipe_rst),.stop_on_gap(stop_on_gap),
         .s_data(tx_data),.s_keep(tx_keep),.s_valid(tx_valid&&armed&&tx_enable),.s_ready(ingress_s_ready),.s_last(tx_last),
         .m_data(ingress_data),.m_valid(ingress_valid),.m_ready(ingress_ready),.m_last(ingress_last),
         .seq_err_cnt(seq_err_cnt),.malformed_cnt(ingress_malformed),.halted(ingress_halted),.expected_sample(ingress_expected));
+    wire [31:0] ingress_skid_keep;wire [255:0] ingress_skid_data;
+    wire ingress_skid_valid,ingress_skid_ready,ingress_skid_last;
     wire [256:0] ring_input;wire ring_input_valid,ring_input_ready;
+    stream_axis_skid #(.DATA_WIDTH(256),.KEEP_WIDTH(32),.USER_WIDTH(1)) ingress_skid_i(
+        .clk(eth_clk),.rst(eth_pipe_rst),.s_data(ingress_data),.s_keep(32'hffffffff),
+        .s_valid(ingress_valid&&armed),.s_ready(ingress_ready),.s_last(ingress_last),.s_user(1'b0),
+        .m_data(ingress_skid_data),.m_keep(ingress_skid_keep),.m_valid(ingress_skid_valid),
+        .m_ready(ingress_skid_ready),.m_last(ingress_skid_last),.m_user());
     stream_async_fifo #(.WIDTH(257),.DEPTH(4096),.SYNC_RST(1)) ingress_cdc(
-        .rst(eth_pipe_rst),.s_clk(eth_clk),.s_data({ingress_last,ingress_data}),
-        .s_valid(ingress_valid&&armed),.s_ready(ingress_ready),.m_clk(ddr_clk),
+        .rst(eth_pipe_rst),.s_clk(eth_clk),.s_data({ingress_skid_last,ingress_skid_data}),
+        .s_valid(ingress_skid_valid&&armed),.s_ready(ingress_skid_ready),.m_clk(ddr_clk),
         .m_data(ring_input),.m_valid(ring_input_valid),.m_ready(ring_input_ready));
     wire [255:0] ring_output;wire ring_output_valid,ring_output_ready,ring_running,ring_idle;
     assign ddr_idle=!tx_enable||(ring_idle&&!ring_enable);

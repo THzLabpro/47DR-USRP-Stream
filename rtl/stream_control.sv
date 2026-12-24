@@ -13,7 +13,11 @@ module stream_control(
     input wire [31:0] underflow_cnt,input wire [31:0] overflow_cnt,input wire [31:0] seq_err_cnt,
     input wire [31:0] axi_error_cnt,input wire [31:0] level_bytes,input wire [31:0] free_bytes,
     input wire [63:0] consumed_samples,input wire [31:0] adc_pair_errors,
+    input wire [31:0] wide_rx_malformed_cnt,endpoint_malformed_cnt,ingress_malformed_cnt,
+    input wire [31:0] mac_rx_overflow_cnt,
     output reg enable=0,output reg digital_loopback=0,output reg stop_on_gap=0,
+    output reg disable_tx=0,output reg disable_rx=0,
+    output wire tx_enable,output wire rx_enable,
     output reg [1:0] rate_mode=0,output reg [31:0] start_watermark=32'd67108864,
     output reg static_arp_enable=0,output reg [31:0] static_peer_ip=0,
     output reg [47:0] static_peer_mac=0,output reg clear_stream=0,
@@ -30,6 +34,9 @@ module stream_control(
     reg [15:0] mb_done=0;reg [7:0] mb_error=0;
     reg [63:0] consumed_snapshot=0;
     reg [383:0] bist_snapshot=0;
+    wire [31:0] malformed_total=wide_rx_malformed_cnt+endpoint_malformed_cnt+ingress_malformed_cnt;
+    assign tx_enable=!disable_tx;
+    assign rx_enable=!disable_rx;
     assign s_awready=!aw_pending&&!s_bvalid;
     assign s_wready=!w_pending&&!s_bvalid;
     assign s_arready=!s_rvalid;
@@ -42,7 +49,8 @@ module stream_control(
         clear_stream<=0;bist_clear<=0;
         if(rst)begin
             aw_pending<=0;w_pending<=0;s_bvalid<=0;s_rvalid<=0;s_bresp<=0;s_rresp<=0;s_rdata<=0;
-            enable<=0;digital_loopback<=0;stop_on_gap<=0;rate_mode<=0;start_watermark<=67108864;
+            enable<=0;digital_loopback<=0;stop_on_gap<=0;disable_tx<=0;disable_rx<=0;
+            rate_mode<=0;start_watermark<=67108864;
             static_arp_enable<=0;static_peer_ip<=0;static_peer_mac<=0;
             wide_mode<=0;bist_enable<=0;bist_mode<=0;bist_snapshot<=0;
             credit_interval<=625000;credit_packets<=64;credit_low_watermark<=33554432;credit_high_watermark<=134217728;
@@ -64,7 +72,9 @@ module stream_control(
                     16'h000c:if(wstrb[0])begin
                         if(!enable&&!running)begin
                             digital_loopback<=wdata[1];stop_on_gap<=wdata[2];clear_stream<=wdata[3];
-                            if(wdata[0]&&!wdata[3]&&ps_ready&&calibrated&&!bist_enable&&!bist_busy)enable<=1;
+                            disable_tx<=wdata[4];disable_rx<=wdata[5];
+                            if(wdata[0]&&wdata[4]&&wdata[5])s_bresp<=2;
+                            else if(wdata[0]&&!wdata[3]&&ps_ready&&calibrated&&!bist_enable&&!bist_busy)enable<=1;
                             else if(wdata[0])s_bresp<=2;
                         end else if(!wdata[0])enable<=0;
                         else s_bresp<=2;
@@ -104,7 +114,7 @@ module stream_control(
                     16'h0000:s_rdata<=32'h47535431;
                     16'h0004:s_rdata<=32'h00010000;
                     16'h0008:s_rdata<={28'd0,halted,calibrated,running,ps_ready};
-                    16'h000c:s_rdata<={29'd0,stop_on_gap,digital_loopback,enable};
+                    16'h000c:s_rdata<={26'd0,disable_rx,disable_tx,1'b0,stop_on_gap,digital_loopback,enable};
                     16'h0010:s_rdata<={30'd0,rate_mode};
                     16'h0014:s_rdata<=start_watermark;
                     16'h0018:s_rdata<={31'd0,static_arp_enable};
@@ -125,6 +135,8 @@ module stream_control(
                     16'h0054:s_rdata<=credit_packets;
                     16'h0058:s_rdata<=credit_low_watermark;
                     16'h005c:s_rdata<=credit_high_watermark;
+                    16'h0060:s_rdata<=malformed_total;
+                    16'h0064:s_rdata<=mac_rx_overflow_cnt;
                     16'h0070:s_rdata<=mb_arg0;
                     16'h0074:s_rdata<=mb_arg1;
                     16'h0078:s_rdata<=mb_req_cmd;

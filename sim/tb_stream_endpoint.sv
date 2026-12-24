@@ -7,11 +7,12 @@ module tb_stream_endpoint;
     reg [255:0] data=0;
     wire hready,ready,sv,sl;wire [255:0] sd;wire [31:0] sk;
     reg sr=1,credit_valid=0,rx_stream_valid=0;
-    wire cr,rr,thv,tv,tl,active,force_credit,stop_request;
+    wire cr,rr,thv,tv,tl,active,force_credit,stop_request,tx_idle;
     wire [31:0] dest_ip,tk,malformed;wire [15:0] dest_port,tx_length;wire [255:0] td;
     reg thr=0,tr=0;
     stream_udp_endpoint dut(
-        .clk(clk),.rst(rst),.arm(arm),.rx_hdr_valid(hvalid),.rx_hdr_ready(hready),
+        .clk(clk),.rst(rst),.arm(arm),.rx_data_enable(1'b1),.tx_idle(tx_idle),
+        .rx_hdr_valid(hvalid),.rx_hdr_ready(hready),
         .rx_src_ip(source_ip),.rx_src_port(source_port),.rx_length(length),
         .rx_data(data),.rx_keep(keep),.rx_valid(valid),.rx_ready(ready),.rx_last(last),.rx_error(error),
         .tx_stream_data(sd),.tx_stream_keep(sk),.tx_stream_valid(sv),.tx_stream_ready(sr),.tx_stream_last(sl),
@@ -52,16 +53,19 @@ module tb_stream_endpoint;
         if(!active||credits!=1)$fatal(1,"peer ownership");
         source_port=19102;metadata(32);beat(header(4,0),1);repeat(2)@(negedge clk);
         if(credits!=2)$fatal(1,"idempotent HELLO");
+        source_port=19103;metadata(32);beat(header(5,0),1);repeat(2)@(negedge clk);
+        if(!active||stops!=0)$fatal(1,"foreign STOP cleared peer");
+        source_port=19102;
         credit_valid=1;rx_stream_valid=1;wait(thv);
         repeat(4)begin @(negedge clk);if(!thv||tx_length!=48||dest_port!=19102||dest_ip!=32'h7f000001)$fatal(1,"credit header hold");end
         thr=1;@(negedge clk);thr=0;
         repeat(3)begin @(negedge clk);if(!tv||td!=256'h3333||cr||rr)$fatal(1,"payload hold");end
-        tr=1;@(negedge clk);credit_valid=0;tr=0;
+        tr=1;@(negedge clk);credit_valid=0;
         wait(thv);if(tx_length!=8192)$fatal(1,"RX arbitration");
         thr=1;@(negedge clk);thr=0;
-        tr=1;@(negedge clk);rx_stream_valid=0;tr=0;
+        tr=1;@(negedge clk);rx_stream_valid=0;
         metadata(32);beat(header(5,0),1);repeat(3)@(negedge clk);
-        if(active||stops!=1||malformed!=1)$fatal(1,"STOP or malformed accounting");
+        if(active||stops!=1||malformed!=2||!tx_idle)$fatal(1,"STOP or malformed accounting");
         $display("ENDPOINT_TEST_PASS hello=2 foreign_peer_rejected=1 tx_beats=2 credit_fairness=1 stop=1");$finish;
     end
     initial begin #100000;$fatal(1,"endpoint timeout");end

@@ -33,6 +33,8 @@ input  [31:0]       fw_ver,
 input [7:0]         adc_over_volt,
 input               dev_clk_locked
     );
+reg [15:0] last_commit_seq;
+wire mb_busy_visible = mb_busy && (mb_req_cmd[31:16] != last_commit_seq);
 // Register Interface
 always @(posedge axi_gp_clk) begin
   if (axi_rst == 1'b1) begin
@@ -53,12 +55,15 @@ end
 always @(posedge axi_gp_clk) begin
     mb_commit <= 32'd0;
     if (axi_rst) begin
-        mb_alive <= 1'b0; mb_resp0 <= 0; mb_resp1 <= 0;
+        mb_alive <= 1'b0; mb_resp0 <= 0; mb_resp1 <= 0; last_commit_seq <= 0;
     end else if (up_wreq) begin
         case (up_waddr[15:2])
             14'd20: mb_resp0 <= up_wdata;
             14'd21: mb_resp1 <= up_wdata;
-            14'd22: mb_commit <= up_wdata;
+            14'd22: begin
+                mb_commit <= up_wdata;
+                if (up_wdata[0]) last_commit_seq <= up_wdata[31:16];
+            end
             14'd23: mb_alive <= up_wdata[0];
         endcase
     end
@@ -108,7 +113,7 @@ end else begin
       14'd16  :up_rdata<=mb_req_cmd;
       14'd17  :up_rdata<=mb_req_arg0;
       14'd18  :up_rdata<=mb_req_arg1;
-      14'd19  :up_rdata<={31'd0,mb_busy};
+       14'd19  :up_rdata<={31'd0,mb_busy_visible};
       14'd20  :up_rdata<=mb_resp0;
       14'd21  :up_rdata<=mb_resp1;
       14'd23  :up_rdata<={31'd0,mb_alive};

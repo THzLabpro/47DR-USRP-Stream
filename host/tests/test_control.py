@@ -2,9 +2,12 @@ import pathlib
 import socket
 import struct
 import sys
+import sys
 import threading
 import unittest
+from unittest import mock
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]/'python'))
+import stream_control
 from stream_control import Control, REQUEST, RESPONSE, MAGIC
 
 
@@ -49,6 +52,83 @@ class ControlTests(unittest.TestCase):
             self.assertEqual(errors, [])
         finally:
             sock.close()
+
+    def test_mailbox_poll_and_argument_encoding(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(('127.0.0.1', 0));sock.settimeout(5)
+        errors, writes = [], {}
+        def serve():
+            try:
+                command = 0
+                for _ in range(6):
+                    data, peer = sock.recvfrom(2048)
+                    magic, version, op, seq, address, count, flags, status, reserved = REQUEST.unpack_from(data)
+                    self.assertEqual((magic, version, flags, status, reserved), (MAGIC, 1, 0, 0, 0))
+                    if op == 2:
+                        writes[address] = struct.unpack_from('<I', data, 24)[0]
+                        if address == 0x78:
+                            command = writes[address]
+                    response = RESPONSE.pack(MAGIC, 1, op | 128, seq, address, count, 0, 0, 0, 0)
+                    if op == 1:
+                        if address == 0x7c:
+                            values = [(command & 0xffff0000) | (1 << 1)]
+                        elif address == 0x80:
+                            values = [0x12345678]
+                        elif address == 0x84:
+                            values = [0x00000002]
+                        else:
+                            values = [0]
+                        response += struct.pack('<I', values[0])
+                    sock.sendto(response, peer)
+            except BaseException as exc:
+                errors.append(exc)
+        thread = threading.Thread(target=serve);thread.start()
+        try:
+            control = Control(port=sock.getsockname()[1], timeout=1)
+            control.mailbox(0x0021, 1, (-125000) & 0xffffffff)
+            self.assertEqual(writes[0x70], 1)
+            self.assertEqual(writes[0x74], (-125000) & 0xffffffff)
+            self.assertEqual(writes[0x78] & 0xffff, 0x0021)
+            self.assertEqual(control.mailbox_sequence, writes[0x78] >> 16)
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+        finally:
+            sock.close()
+
+    def test_direction_flags(self):
+        calls = []
+        class FakeControl:
+            def __init__(self, *args, **kwargs): pass
+            def stop(self): pass
+            def read(self, address, count=1): return [0]
+            def write(self, address, value): calls.append((address, value))
+        with mock.patch.object(stream_control, 'Control', FakeControl), \
+             mock.patch.object(sys, 'argv', ['stream_control.py', 'configure', '--rx-only']):
+            stream_control.main()
+        ctrl_values = [value for address, value in calls if address == 0x0c]
+        self.assertEqual(ctrl_values[-1] & (1 << 4), 1 << 4)
+        calls.clear()
+        with mock.patch.object(stream_control, 'Control', FakeControl), \
+             mock.patch.object(sys, 'argv', ['stream_control.py', 'configure', '--tx-only']):
+            stream_control.main()
+        ctrl_values = [value for address, value in calls if address == 0x0c]
+        self.assertEqual(ctrl_values[-1] & (1 << 5), 1 << 5)
+
+    def test_mailbox_cli_nco_and_dsa_encoding(self):
+        calls = []
+        class FakeControl:
+            def __init__(self, *args, **kwargs): pass
+            def mailbox(self, opcode, arg0=0, arg1=0):
+                calls.append((opcode, arg0, arg1))
+                return {'opcode': opcode, 'r0': 0, 'r1': 0, 'error': 0}
+        with mock.patch.object(stream_control, 'Control', FakeControl), \
+             mock.patch.object(sys, 'argv', ['stream_control.py', 'nco', 'set', '1', '-125000']):
+            stream_control.main()
+        with mock.patch.object(stream_control, 'Control', FakeControl), \
+             mock.patch.object(sys, 'argv', ['stream_control.py', 'dsa', 'set', '3', '270']):
+            stream_control.main()
+        self.assertEqual(calls, [(0x0021, 1, (-125000) & 0xffffffff), (0x0023, 3, 270)])
 
 
 if __name__ == '__main__':

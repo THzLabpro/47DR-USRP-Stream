@@ -126,6 +126,10 @@ void awg_ps_mbox_poll(void)
 {
     if (!(MB_READ(MB_STAT) & 1U)) return;
     u32 cmd = MB_READ(MB_CMD), ch = MB_READ(MB_ARG0), arg = MB_READ(MB_ARG1);
+    static u16 last_seq = 0;
+    u16 seq = (u16)(cmd >> 16);
+    if (seq == last_seq) return;
+    last_seq = seq;
     u32 r0 = 0, r1 = 0, err = MB_OK;
     switch (cmd & 0xffffU) {
     case 0x0001:
@@ -147,6 +151,24 @@ void awg_ps_mbox_poll(void)
     case 0x0011:
         r1 = arg;
         err = awg_set_vop_checked(&RFdcInstPtr, ch, arg, &r0);
+        break;
+    case 0x0020: {
+        int32_t freq_khz = 0;
+        err = awg_mbox_nco_get(&RFdcInstPtr, ch, &freq_khz, &r1);
+        r0 = (u32)freq_khz;
+        break;
+    }
+    case 0x0021: {
+        int32_t actual_khz = 0;
+        err = awg_mbox_nco_set(&RFdcInstPtr, ch, (int32_t)arg, &actual_khz, &r1);
+        r0 = (u32)actual_khz;
+        break;
+    }
+    case 0x0022:
+        err = awg_mbox_dsa_get(&RFdcInstPtr, ch, &r0);
+        break;
+    case 0x0023:
+        err = awg_mbox_dsa_set(&RFdcInstPtr, ch, arg, &r0);
         break;
     default:
         err = MB_UNSUPPORTED_OP;

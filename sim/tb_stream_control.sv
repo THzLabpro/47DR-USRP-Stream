@@ -8,11 +8,13 @@ module tb_stream_control;
     wire awready,wready,bvalid,arready,rvalid;
     wire [1:0] bresp,rresp;wire [31:0] rdata;
     wire enable,loopback,stop_on_gap,static_enable,clear_stream,mb_busy;
+    wire disable_tx,disable_rx,tx_enable,rx_enable;
     wire [1:0] rate_mode;wire [31:0] watermark,peer_ip,mb_cmd,mb_arg0,mb_arg1;
     wire [47:0] peer_mac;
     wire wide_mode,bist_enable,bist_clear;wire [1:0] bist_mode;
     reg bist_busy=0;
     reg [31:0] mb_commit=0;
+    reg [31:0] wide_malformed=0,endpoint_malformed=0,ingress_malformed=0,mac_overflow=0;
     reg [63:0] consumed=64'h12345678ffffffff;
     stream_control dut(
         .clk(clk),.rst(rst),.s_awaddr(awaddr),.s_awvalid(awvalid),.s_awready(awready),
@@ -26,8 +28,11 @@ module tb_stream_control;
         .enable(enable),.digital_loopback(loopback),.stop_on_gap(stop_on_gap),.rate_mode(rate_mode),
         .start_watermark(watermark),.static_arp_enable(static_enable),.static_peer_ip(peer_ip),
         .static_peer_mac(peer_mac),.clear_stream(clear_stream),.mb_busy(mb_busy),
+        .disable_tx(disable_tx),.disable_rx(disable_rx),.tx_enable(tx_enable),.rx_enable(rx_enable),
         .mb_req_cmd(mb_cmd),.mb_req_arg0(mb_arg0),.mb_req_arg1(mb_arg1),
         .mb_alive(1'b1),.mb_commit(mb_commit),.mb_resp0(32'habcdef01),.mb_resp1(32'h12345678),
+        .wide_rx_malformed_cnt(wide_malformed),.endpoint_malformed_cnt(endpoint_malformed),
+        .ingress_malformed_cnt(ingress_malformed),.mac_rx_overflow_cnt(mac_overflow),
         .wide_mode(wide_mode),.bist_enable(bist_enable),.bist_mode(bist_mode),.bist_clear(bist_clear),
         .bist_busy(bist_busy),.bist_written_bytes(64'h1234567887654321),.bist_read_bytes(64'd2048),
         .bist_cycles(64'd100),.bist_window_written(64'd1024),.bist_window_read(64'd512),
@@ -80,6 +85,7 @@ module tb_stream_control;
         mb_commit=32'h00020001;repeat(3)@(negedge clk);if(!mb_busy)$fatal(1,"wrong completion");
         mb_commit=32'h00010001;repeat(3)@(negedge clk);
         read_reg('h7c,32'h00010002);read_reg('h80,32'habcdef01);read_reg('h84,32'h12345678);
+        repeat(20)read_reg('h7c,32'h00010002);
         write_reg('h78,32'h00010003,15,1,2);
         write_reg('hc,0,1,1,0);running=0;write_reg('h10,0,15,0,0);
         write_reg('h28,1,1,0,0);read_reg('h28,1);
@@ -91,7 +97,11 @@ module tb_stream_control;
         bist_busy=0;write_reg('h90,4,1,0,0);read_reg('h90,4);
         read_reg('ha0,32'h87654321);read_reg('ha4,32'h12345678);
         read_reg('ha8,2048);read_reg('hb0,100);read_reg('hc8,7);read_reg('hcc,9);
-        write_reg('hc,1,1,0,0);if(!enable)$fatal(1,"start after BIST drained");
+        wide_malformed=1;endpoint_malformed=2;ingress_malformed=3;mac_overflow=4;
+        read_reg('h60,6);read_reg('h64,4);
+        write_reg('hc,'h30,15,0,0);read_reg('hc,'h30);
+        if(tx_enable||rx_enable||!disable_tx||!disable_rx)$fatal(1,"disable direction bits");
+        write_reg('hc,0,1,0,0);write_reg('hc,1,1,0,0);if(!enable)$fatal(1,"start after BIST drained");
         $display("CONTROL_TEST_PASS checks=%0d independent_aw_w=1 wstrb=1 response_stall=1 snapshot=1 mailbox=1",checks);$finish;
     end
     initial begin #100000;$fatal(1,"control timeout");end

@@ -179,6 +179,8 @@ module stream_top(
     xpm_cdc_single #(.DEST_SYNC_FF(3),.SRC_INPUT_REG(1)) calibration_cdc_i(
         .src_clk(c0_ddr4_ui_clk),.src_in(c0_init_calib_complete),.dest_clk(clk_eth),.dest_out(calibrated_eth));
     wire enable,clear_stream,digital_loopback,stop_on_gap,static_arp_enable;
+    wire tx_enable,rx_enable,rx_link_loss,endpoint_tx_idle;
+    wire [31:0] wide_rx_malformed_cnt,endpoint_malformed_cnt,ingress_malformed_cnt,mac_rx_overflow_cnt;
     wire wide_mode,bist_enable,bist_clear,bist_busy;wire [1:0] bist_mode;
     wire [63:0] bist_written_bytes,bist_read_bytes,bist_cycles,bist_window_written,bist_window_read;
     wire [31:0] bist_compare_errors,bist_axi_errors;
@@ -216,7 +218,7 @@ module stream_top(
     stream_cdc_snapshot #(.WIDTH(33)) pair_status_i(.src_clk(adc_capture_clk),
         .src_data({adc_pair_fault,adc_pair_errors_adc}),.dest_clk(clk_eth),.dest_data({adc_pair_fault_eth,adc_pair_errors}));
     wire endpoint_stop_request;
-    assign stop_request=endpoint_stop_request||(adc_pair_fault_eth&&!digital_loopback);
+    assign stop_request=endpoint_stop_request||rx_link_loss||(adc_pair_fault_eth&&!digital_loopback);
     assign s30_axis_tdata=dac_data;assign s30_axis_tvalid=dac_valid;assign dac_ready=s30_axis_tready;
     assign led={halted||axi_error_cnt!=0,calibrated_eth&&ps_status[0]};
     assign s00_axis_tdata=256'd0;assign s00_axis_tvalid=1'b1;
@@ -323,6 +325,9 @@ module stream_top(
         .vout32_v_n(vout32_v_n),
         .vout32_v_p(vout32_v_p)
     );
+    wire dci_locked,ddr_sys_rst;
+    DCIRESET dci_reset_i(.RST(power_on_reset),.LOCKED(dci_locked));
+    assign ddr_sys_rst=power_on_reset||!dci_locked;
     pl_ddr4 memory_i(
         .c0_init_calib_complete(c0_init_calib_complete),
         .dbg_clk(),
@@ -383,7 +388,7 @@ module stream_top(
         .c0_ddr4_s_axi_rresp(c0_ddr4_s_axi_rresp),
         .c0_ddr4_s_axi_rid(c0_ddr4_s_axi_rid),
         .c0_ddr4_s_axi_rdata(c0_ddr4_s_axi_rdata),
-        .sys_rst(power_on_reset)
+        .sys_rst(ddr_sys_rst)
     );
     user_control_v22  ps_registers_i(
         .mb_busy(mb_busy_ps),
@@ -457,6 +462,12 @@ module stream_top(
         .credit_packets(credit_packets),
         .credit_low_watermark(credit_low_watermark),
         .credit_high_watermark(credit_high_watermark),
+        .wide_rx_malformed_cnt(wide_rx_malformed_cnt),
+        .endpoint_malformed_cnt(endpoint_malformed_cnt),
+        .ingress_malformed_cnt(ingress_malformed_cnt),
+        .mac_rx_overflow_cnt(mac_rx_overflow_cnt),
+        .tx_enable(tx_enable),
+        .rx_enable(rx_enable),
         .bist_enable(bist_enable),
         .bist_clear(bist_clear),
         .bist_busy(bist_busy),
@@ -609,10 +620,20 @@ module stream_top(
         .axi_rvalid(b_rvalid),
         .axi_rready(b_rready)
     );
+    wire [255:0] ep_to_fab_data;wire [31:0] ep_to_fab_keep;
+    wire ep_to_fab_valid,ep_to_fab_ready,ep_to_fab_last;
+    stream_axis_skid #(.DATA_WIDTH(256),.KEEP_WIDTH(32),.USER_WIDTH(1)) ep_tx_skid_i(
+        .clk(clk_eth),.rst(rst_eth||clear_stream),
+        .s_data(stream_tx_data),.s_keep(stream_tx_keep),.s_valid(stream_tx_valid),
+        .s_ready(stream_tx_ready),.s_last(stream_tx_last),.s_user(1'b0),
+        .m_data(ep_to_fab_data),.m_keep(ep_to_fab_keep),.m_valid(ep_to_fab_valid),
+        .m_ready(ep_to_fab_ready),.m_last(ep_to_fab_last),.m_user());
     stream_fabric  fabric_i(
         .enable(enable),
         .clear_stream(clear_stream),
         .stop_request(stop_request),
+        .tx_enable(tx_enable),
+        .rx_enable(rx_enable),
         .digital_loopback(digital_loopback),
         .stop_on_gap(stop_on_gap),
         .rate_mode(rate_mode),
@@ -636,6 +657,7 @@ module stream_top(
         .eth_rst(rst_eth),
         .ddr_clk(c0_ddr4_ui_clk),
         .ddr_rst(c0_ddr4_ui_clk_sync_rst),
+        .net_tx_idle(endpoint_tx_idle),
         .dac_clk(data_clk),
         .adc_clk(adc_capture_clk),
         .rf_rst(!rf_resetn),
@@ -643,11 +665,12 @@ module stream_top(
         .calibrated(c0_init_calib_complete),
         .adc_valid(adc_paired_valid),
         .ddr_idle(fabric_ddr_idle),
-        .tx_data(stream_tx_data),
-        .tx_keep(stream_tx_keep),
-        .tx_valid(stream_tx_valid),
-        .tx_ready(stream_tx_ready),
-        .tx_last(stream_tx_last),
+        .malformed_cnt(ingress_malformed_cnt),
+        .tx_data(ep_to_fab_data),
+        .tx_keep(ep_to_fab_keep),
+        .tx_valid(ep_to_fab_valid),
+        .tx_ready(ep_to_fab_ready),
+        .tx_last(ep_to_fab_last),
         .rx_data(stream_rx_data),
         .rx_keep(stream_rx_keep),
         .rx_valid(stream_rx_valid),
@@ -762,7 +785,10 @@ module stream_top(
         .rst_eth(rst_eth),
         .sys_reset(power_on_reset),
         .wide_enable(wide_mode),
-        .clear_peer(!armed),
+        .clear_peer(!armed&&endpoint_tx_idle),
+        .wide_malformed_cnt(wide_rx_malformed_cnt),
+        .rx_link_loss(rx_link_loss),
+        .mac_rx_overflow_cnt(mac_rx_overflow_cnt),
         .rx_hdr_valid(rx_hdr_valid),
         .rx_hdr_ready(rx_hdr_ready),
         .rx_src_ip(rx_src_ip),
@@ -838,7 +864,7 @@ module stream_top(
         .rx_non_ip(),
         .tx_frames()
     );
-    awg_eth_bridge #(.BUILD_ID(32'hD4B32026)) control_bridge_i(
+    awg_eth_bridge #(.BUILD_ID(32'hD4B32026),.MAX_WORDS(256),.RX_FIFO_DEPTH(4096),.TX_FIFO_DEPTH(4096)) control_bridge_i(
         .rx_hdr_valid(rx_hdr_valid),
         .rx_hdr_ready(rx_hdr_ready),
         .rx_src_ip(rx_src_ip),
@@ -969,7 +995,9 @@ module stream_top(
         .clk(clk_eth),
         .rst(rst_eth),
         .arm(armed),
-        .malformed_cnt(),
+        .rx_data_enable(rx_enable),
+        .tx_idle(endpoint_tx_idle),
+        .malformed_cnt(endpoint_malformed_cnt),
         .rx_hdr_valid(endpoint_rx_hdr_valid),
         .rx_hdr_ready(endpoint_rx_hdr_ready),
         .rx_src_ip(endpoint_rx_src_ip),

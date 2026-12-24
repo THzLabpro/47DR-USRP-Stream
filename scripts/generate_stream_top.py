@@ -127,6 +127,8 @@ def main():
     xpm_cdc_single #(.DEST_SYNC_FF(3),.SRC_INPUT_REG(1)) calibration_cdc_i(
         .src_clk(c0_ddr4_ui_clk),.src_in(c0_init_calib_complete),.dest_clk(clk_eth),.dest_out(calibrated_eth));
     wire enable,clear_stream,digital_loopback,stop_on_gap,static_arp_enable;
+    wire tx_enable,rx_enable,rx_link_loss,endpoint_tx_idle;
+    wire [31:0] wide_rx_malformed_cnt,endpoint_malformed_cnt,ingress_malformed_cnt,mac_rx_overflow_cnt;
     wire wide_mode,bist_enable,bist_clear,bist_busy;wire [1:0] bist_mode;
     wire [63:0] bist_written_bytes,bist_read_bytes,bist_cycles,bist_window_written,bist_window_read;
     wire [31:0] bist_compare_errors,bist_axi_errors;
@@ -164,7 +166,7 @@ def main():
     stream_cdc_snapshot #(.WIDTH(33)) pair_status_i(.src_clk(adc_capture_clk),
         .src_data({adc_pair_fault,adc_pair_errors_adc}),.dest_clk(clk_eth),.dest_data({adc_pair_fault_eth,adc_pair_errors}));
     wire endpoint_stop_request;
-    assign stop_request=endpoint_stop_request||(adc_pair_fault_eth&&!digital_loopback);
+    assign stop_request=endpoint_stop_request||rx_link_loss||(adc_pair_fault_eth&&!digital_loopback);
     assign s30_axis_tdata=dac_data;assign s30_axis_tvalid=dac_valid;assign dac_ready=s30_axis_tready;
     assign led={halted||axi_error_cnt!=0,calibrated_eth&&ps_status[0]};
 '''
@@ -174,8 +176,13 @@ def main():
     for lane in ['00','01','10','11','20','21','30','31']:
         body += f"    assign m{lane}_axis_tready=1'b1;\n"
     body += instance('system_wrapper', 'ps_rf_i', bd)
+    body += '''    wire dci_locked,ddr_sys_rst;
+    DCIRESET dci_reset_i(.RST(power_on_reset),.LOCKED(dci_locked));
+    assign ddr_sys_rst=power_on_reset||!dci_locked;
+'''
     match = re.search(r'    pl_ddr4 memory_i\((.*?)\n    \);', ddr, re.S)
     memory_connections = match[1].replace('.dbg_clk(dbg_clk)', '.dbg_clk()').replace('.dbg_bus(dbg_bus)', '.dbg_bus()')
+    memory_connections = memory_connections.replace('.sys_rst(power_on_reset)', '.sys_rst(ddr_sys_rst)')
     body += '    pl_ddr4 memory_i(' + memory_connections + '\n    );\n'
     body += instance('user_control_v22', 'ps_registers_i', {
         'mb_busy':'mb_busy_ps', 'mb_req_cmd':'mb_req_cmd_ps', 'mb_req_arg0':'mb_req_arg0_ps', 'mb_req_arg1':'mb_req_arg1_ps',
@@ -190,6 +197,8 @@ def main():
         'halted','underflow_cnt','overflow_cnt','seq_err_cnt','axi_error_cnt','level_bytes','free_bytes','consumed_samples','adc_pair_errors',
         'enable','digital_loopback','stop_on_gap','rate_mode','start_watermark','static_arp_enable','static_peer_ip','static_peer_mac',
         'wide_mode','credit_interval','credit_packets','credit_low_watermark','credit_high_watermark',
+        'wide_rx_malformed_cnt','endpoint_malformed_cnt','ingress_malformed_cnt','mac_rx_overflow_cnt',
+        'tx_enable','rx_enable',
         'bist_enable','bist_clear','bist_busy','bist_mode','bist_written_bytes','bist_read_bytes','bist_cycles',
         'bist_window_written','bist_window_read','bist_compare_errors','bist_axi_errors',
         'clear_stream','mb_busy','mb_req_cmd','mb_req_arg0','mb_req_arg1','mb_commit','mb_resp0','mb_resp1']}
@@ -197,13 +206,23 @@ def main():
     body += instance('stream_control', 'control_i', ctl)
     axi_signals = 'awaddr awlen awsize awburst awvalid awready wdata wstrb wlast wvalid wready bresp bvalid bready araddr arlen arsize arburst arvalid arready rdata rresp rlast rvalid rready'.split()
     body += ddr_bist_integration(axi_signals)
-    fabric = {name:name for name in ['enable','clear_stream','stop_request','digital_loopback','stop_on_gap','rate_mode','start_watermark',
+    fabric = {name:name for name in ['enable','clear_stream','stop_request','tx_enable','rx_enable','digital_loopback','stop_on_gap','rate_mode','start_watermark',
         'dac_data','dac_valid','dac_ready','adc_data','running','halted','armed','busy','underflow_cnt','overflow_cnt','seq_err_cnt',
         'axi_error_cnt','level_bytes','free_bytes','consumed_samples']}
-    fabric.update(eth_clk='clk_eth',eth_rst='rst_eth',ddr_clk='c0_ddr4_ui_clk',ddr_rst='c0_ddr4_ui_clk_sync_rst',
+    fabric.update(eth_clk='clk_eth',eth_rst='rst_eth',ddr_clk='c0_ddr4_ui_clk',ddr_rst='c0_ddr4_ui_clk_sync_rst',net_tx_idle='endpoint_tx_idle',
         dac_clk='data_clk',adc_clk='adc_capture_clk',rf_rst='!rf_resetn',adc_rst='!adc_axis_resetn',calibrated='c0_init_calib_complete',
-        adc_valid='adc_paired_valid',ddr_idle='fabric_ddr_idle')
-    fabric.update({name:'stream_'+name for name in ['tx_data','tx_keep','tx_valid','tx_ready','tx_last','rx_data','rx_keep','rx_valid','rx_ready','rx_last']})
+        adc_valid='adc_paired_valid',ddr_idle='fabric_ddr_idle',malformed_cnt='ingress_malformed_cnt')
+    body += '''    wire [255:0] ep_to_fab_data;wire [31:0] ep_to_fab_keep;
+    wire ep_to_fab_valid,ep_to_fab_ready,ep_to_fab_last;
+    stream_axis_skid #(.DATA_WIDTH(256),.KEEP_WIDTH(32),.USER_WIDTH(1)) ep_tx_skid_i(
+        .clk(clk_eth),.rst(rst_eth||clear_stream),
+        .s_data(stream_tx_data),.s_keep(stream_tx_keep),.s_valid(stream_tx_valid),
+        .s_ready(stream_tx_ready),.s_last(stream_tx_last),.s_user(1'b0),
+        .m_data(ep_to_fab_data),.m_keep(ep_to_fab_keep),.m_valid(ep_to_fab_valid),
+        .m_ready(ep_to_fab_ready),.m_last(ep_to_fab_last),.m_user());
+'''
+    fabric.update({name:'ep_to_fab_'+name[3:] for name in ['tx_data','tx_keep','tx_valid','tx_ready','tx_last']})
+    fabric.update({name:'stream_'+name for name in ['rx_data','rx_keep','rx_valid','rx_ready','rx_last']})
     fabric.update({'axi_'+s:'f_'+s for s in axi_signals})
     body += instance('stream_fabric','fabric_i',fabric)
     # Two independent UDP application ports. Only data payloads change width.
@@ -218,13 +237,16 @@ def main():
                 key=p+side+'_'+name;app_ports[key]=key;body+=f'    wire {width} {key};\n'
     network = {name:name for name in ['qsfp2_refclk_p','qsfp2_refclk_n','qsfp2_rx_p','qsfp2_rx_n','qsfp2_tx_p','qsfp2_tx_n',
         'qsfp2_reset_n','qsfp2_lpmode','qsfp2_modsel_n','static_arp_enable','static_peer_ip','static_peer_mac','clk_eth','rst_eth']}
-    network.update(sys_reset='power_on_reset',wide_enable='wide_mode',clear_peer='!armed',**app_ports)
+    network.update(sys_reset='power_on_reset',wide_enable='wide_mode',clear_peer='!armed&&endpoint_tx_idle',
+                   wide_malformed_cnt='wide_rx_malformed_cnt',rx_link_loss='rx_link_loss',
+                   mac_rx_overflow_cnt='mac_rx_overflow_cnt',**app_ports)
     network.update({name:'' for name in ['rx_gt_locked','rx_aligned','rx_frames','rx_udp_9100','rx_udp_9101','rx_udp_other','rx_non_ip','tx_frames']})
     body += instance('awg_eth_core','network_i',network)
     bridge = {key:value for key,value in app_ports.items() if not key.startswith(('bulk_','wide_'))}
     bridge.update(clk_eth='clk_eth',rst_eth='rst_eth',host_clk='clk_eth',host_resetn='!rst_eth')
     bridge.update({'m_'+name:'s_'+name for name in ['awaddr','awvalid','awready','wdata','wstrb','wvalid','wready','bresp','bvalid','bready','araddr','arvalid','arready','rdata','rresp','rvalid','rready']})
-    body += instance('awg_eth_bridge','control_bridge_i',bridge,"#(.BUILD_ID(32'hD4B32026))")
+    body += instance('awg_eth_bridge','control_bridge_i',bridge,
+                     "#(.BUILD_ID(32'hD4B32026),.MAX_WORDS(256),.RX_FIFO_DEPTH(4096),.TX_FIFO_DEPTH(4096))")
     body += '''    wire [255:0] endpoint_rx_data,endpoint_tx_data,credit_data;
     wire [31:0] endpoint_rx_keep,endpoint_tx_keep,credit_keep;
     wire endpoint_rx_valid,endpoint_rx_ready,endpoint_rx_last,endpoint_rx_error;
@@ -252,7 +274,8 @@ def main():
         's_tready':'narrow_tx_ready','s_tuser':"1'b0"})
     endpoint = {name:name for name in ['stop_request','force_credit','session_active','credit_data','credit_keep','credit_valid','credit_ready','credit_last']}
     endpoint['stop_request']='endpoint_stop_request'
-    endpoint.update(clk='clk_eth',rst='rst_eth',arm='armed',malformed_cnt='')
+    endpoint.update(clk='clk_eth',rst='rst_eth',arm='armed',rx_data_enable='rx_enable',
+                    tx_idle='endpoint_tx_idle',malformed_cnt='endpoint_malformed_cnt')
     for side in ['rx','tx']:
         for name,width in [('hdr_valid',''),('hdr_ready',''),('src_ip' if side=='rx' else 'dst_ip','[31:0]'),
                            ('src_port' if side=='rx' else 'dst_port','[15:0]'),('length','[15:0]')]:
@@ -281,7 +304,7 @@ def main():
     target=ROOT/'rtl/user_control_v22.v'
     if not target.exists():
         target.write_bytes((BASE/'rtl/v22_split/user_control_v22.v').read_bytes())
-    for name in ['optical_port2','demo_management_clock','optical_port1_clk_wiz_0']:
+    for name in ['optical_port2','demo_management_clock']:
         source=BASE/f'ip/eth/{name}/{name}.xci'
         config=json.loads(source.read_text(encoding='utf-8-sig'))
         # Both modern XCI metadata and legacy runtime OUTPUTDIR carry paths.

@@ -27,7 +27,7 @@ if {[llength $argv] && [lindex $argv 0] eq "export-only"} {
     exit
 }
 set_property XPM_LIBRARIES {XPM_CDC XPM_FIFO XPM_MEMORY} [current_project]
-foreach name {optical_port2 demo_management_clock optical_port1_clk_wiz_0} {
+foreach name {optical_port2 demo_management_clock} {
     if {![llength [get_ips -quiet $name]]} {add_files [file join $root ip eth $name $name.xci]}
     generate_target all [get_ips $name]
 }

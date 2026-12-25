@@ -10,12 +10,24 @@
 
 | 检查对象 | `v2` 当前结果 | 证据 |
 | --- | --- | --- |
-| C/C++ 动态库及压测工具 | 事件驱动 Winsock、24 Gb/s 突发节拍、默认端口 9102，零警告编译通过 | [动态库](build/host/usrp47dr_stream.dll)、[压测工具](build/host/stream_bench.exe) |
-| C/C++ 原生测试 | 20 项通过（含 ABI `0x00010000` 结构体大小与偏移静态断言） | [测试源码](host/tests/test_native.cpp) |
-| Python 控制、流式与负例测试 | 26 项通过（含立即信用流控、中途停供及欠速负例拒绝） | [控制测试](host/tests/test_control.py)、[流式测试](host/tests/test_stream_host.py) |
-| Vitis PS 初始化与 NCO/DSA 邮箱固件 | `rf_usrp_stream_init.elf` 编译通过（新增 RFDC NCO 调谐与 UART1 DSA 控制命令） | [编译脚本](scripts/build_firmware.ps1)、[主程序](software/src/main.c) |
-| 完整 RTL 仿真回归 | 18 项全部通过：8 在途 DDR 环双工总线利用率 93.898%、自检 93.913%，500 MS/s 连续 2,000 包接收零溢出（峰值占用 1 包），4 级流水半带逐点位精确一致 | [回归脚本](scripts/run_rtl_tests.ps1) |
-| Vivado 内存态纯综合（`v1` → `v2`） | 综合 WNS `+0.016 ns` → `+0.427 ns`（312.5 MHz 主域 `+0.427 ns`、300 MHz DDR 域 `+0.548 ns`、62.5 MHz DAC/ADC 域 `+13.178/+12.785 ns` 且逻辑级数 26～27 级降至 7～9 级）；DSP `525` → `3`，BRAM `163.5` → `144.5`；`DCIRST-1` `26` → `0`，`DPIP/DPOP` `365` → `0`，`LUTAR-1` `14` → `6`（用户逻辑为 0），豁免后 `Critical CDC` 为 `0` | [纯综合对比摘要](reports/synth_v2/v1_vs_v2_synth_summary.json)、[纯综合时序](reports/synth_v2/timing_synth.rpt)、[纯综合方法学](reports/synth_v2/methodology_synth.rpt)、[纯综合 DRC](reports/synth_v2/drc_synth.rpt)、[纯综合 CDC](reports/synth_v2/cdc_synth.rpt) |
+| C/C++ 动态库及压测工具 | 事件驱动 Winsock，默认端口 9102。窄、宽模式默认分别限速 18.5、24 Gb/s，编译无警告 | [动态库](build/host/usrp47dr_stream.dll)、[压测工具](build/host/stream_bench.exe) |
+| C/C++ 原生测试 | 24 项通过（含 ABI `0x00010000` 结构体大小与偏移静态断言） | [测试源码](host/tests/test_native.cpp) |
+| Python 控制、流式与负例测试 | 31 项通过，覆盖版本识别、信用间隔、限速回环、中途停供及欠速检测 | [控制测试](host/tests/test_control.py)、[流式测试](host/tests/test_stream_host.py) |
+| PS 初始化与 NCO/DSA 邮箱固件 | 新源码已用现有 BSP 和 AArch64 GCC 做语法检查。本轮未重建 ELF，未上板验证 | [编译脚本](scripts/build_firmware.ps1)、[主程序](software/src/main.c) |
+| 完整 RTL 仿真回归 | 21 项通过，含控制与数据通路串联、40 Gb/s 背靠背巨型帧和共享 DDR4 总线。原环形缓冲、自检的 AXI 流水线效率分别为 93.898%、93.913% | [回归脚本](scripts/run_rtl_tests.py)、[仿真摘要](reports/rtl_v2/rtl_test_summary.log) |
+| Vivado 内存态纯综合（`v1` → `v2`） | 综合 WNS `+0.016 ns` → `+0.427 ns`（312.5 MHz 主域 `+0.427 ns`、300.12 MHz DDR 域 `+0.548 ns`、62.5 MHz DAC/ADC 域 `+13.178/+12.785 ns` 且逻辑级数 26～27 级降至 7～9 级）；DSP `525` → `3`，BRAM `163.5` → `144.5`；`DCIRST-1` `26` → `0`，`DPIP/DPOP` `365` → `0`，`LUTAR-1` `14` → `6`（用户逻辑为 0），豁免后 `Critical CDC` 为 `0` | [纯综合对比摘要](reports/synth_v2/v1_vs_v2_synth_summary.json)、[纯综合时序](reports/synth_v2/timing_synth.rpt)、[纯综合方法学](reports/synth_v2/methodology_synth.rpt)、[纯综合 DRC](reports/synth_v2/drc_synth.rpt)、[纯综合 CDC](reports/synth_v2/cdc_synth.rpt) |
+
+本轮只检查综合后的建立时间、指定设计规则和跨时钟域路径。最差保持时间余量（WHS）为 −0.489 ns，仍有 273 个无时钟端点和 277 个内部未约束端点。方法学报告的 265 条 TIMING-17 均位于 DDR4 校准逻辑，另有 1 条 TIMING-54 涉及光口管理时钟的约束范围。以上结果须在完整布局布线后重新检查，v1 的路由签核结论不适用于 v2。
+
+[串联仿真](reports/rtl_v2/tb_stream_system_flow_xsim.log)直接使用生成顶层的控制、端点、缓冲、数据通路和信用回传连接。单收启动后等待 576 μs，HELLO 前采样计数和溢出均为零。建立会话后连续接收 16 包，期间丢弃 1 个误发的 TX_DATA 包，STOP 正常生效。单发和数字双工各发送 224 包，分别逐拍核对 56,115 和 56,176 个 DAC 数据字，双工核对 220 个完整回传包。停流前预留 4 包，避免测试源主动断供。两种模式各收到 72 个信用包，欠载、溢出和序号错误均为零。单发时模拟 ADC 单边有效和配对故障，发送未中断。
+
+[宽网口仿真](reports/rtl_v2/tb_stream_mac256_line_xsim.log)按 40 Gb/s 连续输入 96 帧，每帧 UDP 负载 8,192 B。测试源不等待下游就绪，帧间隔计入前导码、帧校验序列和最小帧间隙。128 KiB 接收 FIFO 无溢出，输出的帧数、元数据、数据和末拍全部匹配。另在四时钟域仿真中以 500 MS/s 连续接收 2,000 包，4,080,000 个复数样点全部匹配。
+
+[主机限速测试](reports/python_tests_v2.log)每档核对 32,768 个 UDP 满长包，只回传信用。窄、宽模式默认速率分别测得 96.533、92.551 MS/s。窄模式限速 1.28 Gb/s 时，按包长和收包时间折算为 1.2765 Gb/s。宽模式设置 36 Gb/s 和仅信用驱动时，分别测得 96.335、96.920 MS/s。设置值表示上限。
+
+[本机单音回送](reports/host_v2/echo_throughput.log)逐包返回全部样点，每 16 包更新信用，主机目标缓冲为 1 MiB。窄、宽模式各测 3 秒，分别达到 69.824、71.076 MS/s，均无序号缺口和主机队列丢包。原模拟端把 64 MiB 样点容量直接用作套接字容量，满窗口时出现序号缺口。给协议头和报文元数据预留空间后，[逐包与每 16 包回信用的对照测试](reports/host_v2/echo_window_checked.log)在 1、32、63、64 MiB 四档窗口下均未再出现缺口。
+
+[协议模拟器长测](reports/host_v2/summary.json)另用计数器、伪随机序列、单音各生成 60 秒后排空，分别核对 512,823,360、514,147,320、517,321,560 个样点。缺包、乱序和欠载负例均按预期检出。测试只经过本机 UDP，未验证网卡和板上 500 MS/s 实时收发。
 
 ### `v1` 已签核发布记录（对应 `01_board_release/v3_0_stream`）
 
@@ -61,6 +73,8 @@ RTL 回归覆盖环形地址回绕、突发抖动、下游暂停接收、缺包�
 
 ## 数据通路与时钟
 
+`v2` 的 `start` 只允许建立会话。启用接收时，主机须在 UDP 9102 发送 HELLO，端点确认会话后，接收链才开始计入样点。双工还须等发送缓冲达到起播水位。单收时端点丢弃 TX_DATA，仍接收 STOP。单发时关闭 ADC 配对，屏蔽配对故障引起的停流，保留链路失锁保护。
+
 TX 依次经过 UDP 9102、报文与序号检查、异步 FIFO、DDR4 环形缓冲、预充起播、补零及 4 级对称流水半带插值，送入 RFDC；停流或非有效拍期间 DAC 数据端强制输出零值。`v2` 中 DDR4 使用 31 位字节地址、256 位 AXI 数据、最多 8 笔在途读写（环形缓冲最大 64 beat 突发、DDR 自检最大 128 beat 突发，硬件自动按 4 KiB 与 2 GiB 边界切分），环形地址空间为 2 GiB，起播水位默认 64 MiB。上电复位串联 `DCIRESET` 锁定信号并同步寄存后驱动 MIG 复位。
 
 RX 从 RFDC 的独立 I/Q 输出开始，先按顺序配对，再经过 4 级流水半带抽取，经异步 FIFO 送入 312.5 MHz Ethernet 时钟域内约 1 MiB 的整包 URAM 缓冲（`CASCADE_HEIGHT=4`），主动发回已建立会话的主机。RX 数据不访问 PL DDR4。缓冲满时按整包丢弃，样点时间轴继续前进并计数。I/Q 配对队列满或光口接收链路失锁会触发整包边界优雅停流并保留诊断，支持单发、单收和全双工独立配置。
@@ -81,9 +95,25 @@ ADC 和 DAC 分别由 RFDC 的 `clk_adc1` 和 `clk_dac2` 输出 78.125 MHz，再
 
 RFDC 固定为 ADC/DAC 各 5 GS/s、10 倍抽取/插值、C2C 复数模式及 Fine NCO。活动通道为 Tile 3，对应 DAC6/7 和 ADC6/7。PL 依次提供 500、250、125、62.5 MS/s，62.5 MS/s 是额外的整数档。15 tap 半带系数为 `[-3,0,25,0,-112,0,602,1024,602,0,-112,0,25,0,-3]/2048`，定点输出保留高 14 位。实际模拟端口极性、I/Q 字序和频率响应仍须上板核对。
 
+锁定的 RFDC 配置中，细混频数控振荡器（NCO）的初始频率为 1.5 GHz。处理器初始化时将 Tile 3 的 ADC 块 0、1 和 DAC 块 0、2 分别设为 0 MHz、0°，再读回检查。频率绝对误差须小于 10⁻⁶ MHz，且相位偏置须为零，否则初始化失败。运行时仍可通过邮箱调整 NCO 和数字步进衰减器（DSA）。
+
 阶段 A 经过原 64 位 UDP 栈，阶段 B 的宽 MAC 模式在 256 位 Ethernet 帧接口处直接封装、解析 UDP 9102，控制和 ARP 继续走原栈。宽接收通路分级计算 UDP 校验和，最后一拍后等待 6 个 Ethernet 周期再发布整帧，期间由 MAC 帧 FIFO 缓冲后续输入。宽发送通路在接收报文元数据后，用额外两拍计算 IPv4 校验和，再发送报文头。UDP 端点先寄存首拍，再检查协议头，避免 RAM 输出经过协议比较后直接控制同一 RAM 的读取。流入口进一步寄存协议头，再做 64 位序号与补零判断，使 MAC 存储器读路径和序号算术分处不同周期。
 
 独立组件在 3.103 ns 时钟约束下布局布线，接收组件得到 WNS +0.341 ns、WHS +0.043 ns，见 [接收组件报告](reports/mac_rx_timing_routed.rpt)。发送组件得到 WNS +0.506 ns、WHS +0.069 ns，见 [发送组件报告](reports/mac_tx_timing_routed.rpt)。这些结果的范围仅限相应组件。当前宽模式沿用 500 MS/s RFDC 配置，625～1000 MS/s 需要按正式方案先取得实板 DDR4 与主机持续带宽，再冻结相应 RFDC 配置并单独构建，当前未承诺这些速率。
+
+### DDR4 控制器效率和共享总线带宽
+
+[环形缓冲测试](sim/tb_stream_axi_ring.sv)使用两种存储器模型。原模型允许 AXI 读、写数据通道同拍传输，稳态效率为读写成交拍数之和除以两倍稳态周期数。93.898% 表示控制器流水线效率，不能直接换算为 DDR4 持续带宽。
+
+共享模型按 32 位 DDR4-2400 的理论上限 76.8 Gb/s 计算。每个 300 MHz 用户时钟周期最多读或写一个 256 位数据字，方向切换留 4 拍，每 2,340 拍中保留 105 拍刷新。计入起播、排空和测试末尾等待，72,582 拍内读写各 32,640 拍，转向 985 次，刷新占 3,255 拍。总线利用率为 89.940%，读写合计 69.074 Gb/s。每个 TX 样点写入、读出各一次，因此对应的有效样点流量为 34.537 Gb/s。RX 使用片上缓存，不占用 DDR4。
+
+| 复数采样率 | 5.0 GS/s 射频时钟分频 | sc16 样点流量 | DDR4 读写合计需求 | 模型带宽减去需求 |
+| --- | --- | --- | --- | --- |
+| 500 MS/s | ÷10 | 16 Gb/s | 32 Gb/s | 37.074 Gb/s |
+| 625 MS/s | ÷8 | 20 Gb/s | 40 Gb/s | 29.074 Gb/s |
+| 1,000 MS/s | ÷5 | 32 Gb/s | 64 Gb/s | 5.074 Gb/s |
+
+625 和 1,000 MS/s 是整数分频候选档，需单独配置射频转换器和接口时钟并重新构建。表中裕量只适用于上述转向、刷新和突发传输假设。实际行冲突、控制器调度、板上校准及主机持续吞吐仍待实测。
 
 ## 网络协议
 
@@ -106,9 +136,13 @@ UDP 9102 使用小端字段。仅支持 `stream_id=0` 和 `sc16`，数据包样�
 
 CREDIT_STAT 的时间节拍和已接收 TX 包数节拍可以分别配置，任一到期即触发。DDR 水位进入或离开低水位、高水位区域，以及 U/O/S 计数变化，也会触发状态包。默认时间间隔为 625,000 个 Ethernet 周期、包数间隔为 64 包，低水位 32 MiB、高水位 128 MiB。时间节拍或包数节拍写 0 可单独关闭，水位阈值写 0 关闭对应比较。下游暂停接收时保持当前报文不变，期间的新触发合并为下一份状态快照。
 
+在 `stream_control.py configure` 中，`--watermark` 设置起播水位，`--target-buffer-bytes` 用于核对主机的 `stream_bench --buffer-bytes`，两端的目标缓冲大小需手动填为同一值。目标缓冲按每包 8,160 B 的整数包计，必须能达到起播水位。客户端自动选择不超过 625,000 拍的信用间隔，使一个间隔内消耗的字节量不超过两项水位较小值的四分之一。手动指定 `--credit-cycles` 时执行同样检查。例如 500 MS/s、64 KiB 起播、128 KiB 目标缓冲时，间隔最多 2,560 拍（8.192 μs）。这个上限没有计入电脑调度和往返延迟。
+
+`u47_open` 沿用原接口并使用窄模式默认值。`u47_open_paced`、Python 的 `Stream(wide=..., tx_gbps=...)` 和 `stream_bench --wide --tx-gbps` 按主机所选模式限速，须与板端配置一致。省略速率时窄模式上限为 18.5 Gb/s，宽模式默认 24 Gb/s，可指定至 40 Gb/s，宽模式设 0 时只依据信用发送。限速按无 VLAN 的以太网线速估算，每个 8,192 B UDP 负载计 8,258 B。窄模式最多积累 4 个满长帧的额度，宽模式最多 64 KiB。压测参数 `--rate` 单独控制应用生成样点的速率。
+
 缺包默认补零以保持时间轴，迟到包丢弃，按配置也可遇缺包停流。对样点长度、keep/last 不合法的包会停流。256 位宽模式先保存并验证完整 Ethernet 帧，阶段 A 的流入口发现负载错误前可能已写入部分数据，因此停流后应清零再重启，不支持整包 DDR 回滚。
 
-UDP 9100 沿用 24 B 控制头，格式为 `<HBBIIHHII>`，依次为 magic `0xA7E1`、版本 1、读写操作码、请求序号、字节地址、字数、flags、保留状态、保留字。读操作码为 1，写为 2。响应采用原操作码按位或 `0x80`。使用 [控制客户端](host/python/stream_control.py) 避免手工组包。
+UDP 9100 沿用 24 B 控制头，格式为 `<HBBIIHHII>`，依次为 magic `0xA7E1`、版本 1、读写操作码、请求序号、字节地址、字数、flags、保留状态、保留字。读操作码为 1，写为 2。响应采用原操作码按位或 `0x80`。[控制客户端](host/python/stream_control.py) 的 `status` 用操作码 3 读取 INFO 的第 4 个字，`0xD4B32026` 对应 v1，`0xD4B42026` 对应 v2，其他值标为 unknown。
 
 ## 寄存器
 
@@ -153,7 +187,7 @@ UDP 9100 沿用 24 B 控制头，格式为 `<HBBIIHHII>`，依次为 magic `0xA7
 .\build\host\test_native.exe
 py -3.12 -X utf8 -m unittest discover -s host\tests -p 'test_*.py' -v
 py -3.12 -X utf8 scripts\run_host_tests.py --long
-.\scripts\run_rtl_tests.ps1
+python scripts\run_rtl_tests.py
 py -3.12 -X utf8 host\python\stream_control.py --dry-run configure --rate 125 --digital-loopback
 ```
 
@@ -181,7 +215,9 @@ py -3.12 -X utf8 scripts\package_release.py
 
 MIG 初次建立使用 [IP 配置脚本](scripts/configure_ip.tcl)。现有项目的 IP 缓存可直接复用。仅需恢复已完成路由设计的签核和位流/XSA 导出时，可为 `build_stream.tcl` 增加 `-tclargs export-only`，不用重跑综合及布局布线。`package_release.py` 检查整机签核、最终 XSA/ELF 配对、XSA 内嵌位流与独立位流一致性后生成发布清单。
 
-## 整机签核与限制
+完整构建首次启动时将原位流、XSA 和两个设计检查点保存到 `build/archive_v1_signed/`，将报告和签核指标保存到 `reports/archive_v1_signed/`。之后每次构建在打开工程前移除旧的 `reports/system/metrics.txt`。v2 默认发布到 `01_board_release/v3_1_stream`，`--dest` 可指定其他空目录。发布脚本拒绝写入已签核的 `v3_0_stream` 及其子目录，也拒绝把旧位流重新作为 v2 发布。
+
+## v1 整机签核与限制
 
 签核对象为同时包含阶段 A 和 256 位宽 MAC 通路的 `stream_top`，器件为 `xczu47dr-fsve1156-2-i`。全部 139,456 个可布线网络均已完成路由，路由错误为零，见 [路由报告](reports/system/route_status.rpt)。
 

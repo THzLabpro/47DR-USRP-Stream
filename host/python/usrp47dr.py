@@ -34,6 +34,7 @@ def load_library(path=None):
     for name, arguments, result in [
         ('u47_default_config', [C.POINTER(Config)], None),
         ('u47_open', [C.POINTER(Config), C.POINTER(C.c_void_p)], C.c_int),
+        ('u47_open_paced', [C.POINTER(Config), C.POINTER(C.c_void_p), C.c_int, C.c_double], C.c_int),
         ('u47_close', [C.c_void_p], None),
         ('u47_acquire_tx_block', [C.c_void_p, C.POINTER(Block)], C.c_int),
         ('u47_commit_tx_block', [C.c_void_p, C.POINTER(Block)], C.c_int),
@@ -46,7 +47,8 @@ def load_library(path=None):
 
 
 class Stream:
-    def __init__(self, peer='127.0.0.1', port=9102, queue_blocks=4096, target_bytes=128 << 20, library=None):
+    def __init__(self, peer='127.0.0.1', port=9102, queue_blocks=4096, target_bytes=128 << 20, library=None,
+                 *, wide=False, tx_gbps=-1):
         self.lib = load_library(library)
         config = Config()
         self.lib.u47_default_config(C.byref(config))
@@ -54,7 +56,7 @@ class Stream:
         config.peer_ip, config.peer_port = self._peer, port
         config.queue_blocks, config.target_buffer_bytes = queue_blocks, target_bytes
         self.handle = C.c_void_p()
-        result = self.lib.u47_open(C.byref(config), C.byref(self.handle))
+        result = self.lib.u47_open_paced(C.byref(config), C.byref(self.handle), int(wide), tx_gbps)
         if result:
             raise OSError(f'u47_open returned {result}')
 

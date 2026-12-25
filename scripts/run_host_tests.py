@@ -7,7 +7,7 @@ import sys
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-REPORTS = ROOT / 'reports/host'
+REPORTS = ROOT / 'reports/host_v2'
 
 
 def benchmark(name, mode, seconds, *, fault=None, limit=0, continuous=False,

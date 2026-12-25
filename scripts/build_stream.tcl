@@ -2,6 +2,40 @@ set_param general.maxThreads 8
 set root [file normalize [file join [file dirname [info script]] ..]]
 set reports [file join $root reports system]
 file mkdir $reports
+# Save the signed v1 outputs once, before opening or resetting any project run.
+proc stream_prepare_build {root reports} {
+    set old [file join $root build system]
+    set saved [file join $root build archive_v1_signed]
+    set history [file join $root reports archive_v1_signed]
+    set metrics [file join $reports metrics.txt]
+    set products {rf_usrp_stream_v1.bit rf_usrp_stream_v1.xsa routed.dcp post_synth.dcp}
+    if {![file exists $history] && ![file exists $saved] && [file isfile $metrics]} {
+        set fd [open $metrics r]
+        set previous [read $fd]
+        close $fd
+        if {![regexp -line {^PASS=1$} $previous]} {error "No signed v1 metrics to archive"}
+        foreach name $products {
+            if {![file isfile [file join $old $name]]} {error "Missing v1 product $name"}
+        }
+        file mkdir $saved $history
+        foreach name $products {file copy [file join $old $name] $saved}
+        foreach path [glob -nocomplain -directory $reports *.rpt *.txt] {
+            if {$path ne $metrics} {file copy $path $history}
+        }
+        # The metrics file is copied last and marks a complete archive.
+        file copy $metrics $history
+    }
+    if {[file exists $saved] || [file exists $history]} {
+        foreach name $products {
+            if {![file isfile [file join $saved $name]]} {error "Incomplete v1 archive: $name"}
+        }
+        if {![file isfile [file join $history metrics.txt]]} {error "Incomplete v1 report archive"}
+    } elseif {[file exists [file join $old rf_usrp_stream_v1.bit]]} {
+        error "Existing bitstream has no signed metrics or archive"
+    }
+    if {[file exists $metrics]} {file delete $metrics}
+}
+stream_prepare_build $root $reports
 open_project [file join $root build system vivado d0_clock_probe.xpr]
 proc stream_export_platform {root} {
     # A project-mode XSA with an embedded bitstream reads the completed

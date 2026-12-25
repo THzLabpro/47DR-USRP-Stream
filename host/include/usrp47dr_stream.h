@@ -57,6 +57,9 @@ typedef struct u47_stats {
 typedef struct u47_session u47_session;
 U47_API void u47_default_config(u47_config *config);
 U47_API int u47_open(const u47_config *config, u47_session **out);
+/* Existing u47_open uses narrow auto. wide=0/1 selects defaults of 18.5/24
+   Gb/s on the wire. tx_gbps=-1 selects auto, 0 is wide credit-only. */
+U47_API int u47_open_paced(const u47_config *config, u47_session **out, int wide, double tx_gbps);
 /* Close only after producer/consumer calls have returned. All leased views expire. */
 U47_API void u47_close(u47_session *session);
 /* Exactly one application producer and one application consumer per session.

@@ -1,5 +1,6 @@
 """Generate explicit board integration from the generated IP interfaces."""
 from pathlib import Path
+import argparse
 import re
 import json
 
@@ -72,6 +73,9 @@ def ddr_bist_integration(signals):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--top-only', action='store_true', help='Use staged IP and constraints')
+    args = parser.parse_args()
     wrapper = (ROOT / 'build/system/generated/sources_1/bd/system/hdl/system_wrapper.v').read_text()
     bd_ports = re.findall(r'^  (input|output|inout)\s*(\[[^]]+\])?(\w+);', wrapper, re.M)
     if len(bd_ports) < 90:
@@ -144,7 +148,7 @@ def main():
     wire [31:0] stream_tx_keep,stream_rx_keep;
     wire stream_tx_valid,stream_tx_ready,stream_tx_last,stream_rx_valid,stream_rx_ready,stream_rx_last;
     wire dac_valid,dac_ready;
-    wire adc_paired_valid,adc_pair_fault,adc_pair_fault_eth;
+    wire adc_paired_valid,adc_pair_fault,adc_pair_fault_eth,adc_pair_fault_sync;
     wire [31:0] adc_pair_errors_adc,adc_pair_errors;
     wire [2:0] pair_config;reg pair_clear_toggle=0,pair_enable_previous=0,pair_clear_seen=0;
     always @(posedge clk_eth)begin
@@ -155,7 +159,7 @@ def main():
         end
     end
     stream_cdc_snapshot #(.WIDTH(3)) pair_config_i(.src_clk(clk_eth),
-        .src_data({digital_loopback,pair_clear_toggle,armed}),.dest_clk(adc_capture_clk),.dest_data(pair_config));
+        .src_data({digital_loopback,pair_clear_toggle,armed&&rx_enable}),.dest_clk(adc_capture_clk),.dest_data(pair_config));
     always @(posedge adc_capture_clk)begin
         if(!adc_axis_resetn)pair_clear_seen<=0;else pair_clear_seen<=pair_config[1];
     end
@@ -164,8 +168,9 @@ def main():
         .i_data(m30_axis_tdata),.q_data(m31_axis_tdata),.i_valid(m30_axis_tvalid),.q_valid(m31_axis_tvalid),
         .m_data(adc_data),.m_valid(adc_paired_valid),.fault(adc_pair_fault),.errors(adc_pair_errors_adc));
     stream_cdc_snapshot #(.WIDTH(33)) pair_status_i(.src_clk(adc_capture_clk),
-        .src_data({adc_pair_fault,adc_pair_errors_adc}),.dest_clk(clk_eth),.dest_data({adc_pair_fault_eth,adc_pair_errors}));
+        .src_data({adc_pair_fault,adc_pair_errors_adc}),.dest_clk(clk_eth),.dest_data({adc_pair_fault_sync,adc_pair_errors}));
     wire endpoint_stop_request;
+    assign adc_pair_fault_eth=rx_enable&&adc_pair_fault_sync;
     assign stop_request=endpoint_stop_request||rx_link_loss||(adc_pair_fault_eth&&!digital_loopback);
     assign s30_axis_tdata=dac_data;assign s30_axis_tvalid=dac_valid;assign dac_ready=s30_axis_tready;
     assign led={halted||axi_error_cnt!=0,calibrated_eth&&ps_status[0]};
@@ -193,7 +198,7 @@ def main():
         'axi_gp_clk':'fclk_100m','axi_rst':'!host_resetn',
         **{name:name for name in ['up_wreq','up_waddr','up_wdata','up_wack','up_rreq','up_raddr','up_rdata','up_rack']},
         'mtime_start':'','pps_select':'','clock_1pps':'','phase':'','rf_mode':'','config_done':'config_done',
-        'adc_freeze':'','adc_clear_ov':'','sdr_info':"32'h47535431",'fw_ver':"32'hD4B32026",
+        'adc_freeze':'','adc_clear_ov':'','sdr_info':"32'h47535431",'fw_ver':"32'hD4B42026",
         'adc_over_volt':"8'd0",'dev_clk_locked':'rf_resetn'})
     ctl = {name:name for name in ['s_awaddr','s_awvalid','s_awready','s_wdata','s_wstrb','s_wvalid','s_wready',
         's_bresp','s_bvalid','s_bready','s_araddr','s_arvalid','s_arready','s_rdata','s_rresp','s_rvalid','s_rready',
@@ -212,7 +217,7 @@ def main():
     fabric = {name:name for name in ['enable','clear_stream','stop_request','tx_enable','rx_enable','digital_loopback','stop_on_gap','rate_mode','start_watermark',
         'dac_data','dac_valid','dac_ready','adc_data','running','halted','armed','busy','underflow_cnt','overflow_cnt','seq_err_cnt',
         'axi_error_cnt','level_bytes','free_bytes','consumed_samples']}
-    fabric.update(eth_clk='clk_eth',eth_rst='rst_eth',ddr_clk='c0_ddr4_ui_clk',ddr_rst='c0_ddr4_ui_clk_sync_rst',net_tx_idle='endpoint_tx_idle',
+    fabric.update(session_active='session_active',eth_clk='clk_eth',eth_rst='rst_eth',ddr_clk='c0_ddr4_ui_clk',ddr_rst='c0_ddr4_ui_clk_sync_rst',net_tx_idle='endpoint_tx_idle',
         dac_clk='data_clk',adc_clk='adc_capture_clk',rf_rst='!rf_resetn',adc_rst='!adc_axis_resetn',calibrated='c0_init_calib_complete',
         adc_valid='adc_paired_valid',ddr_idle='fabric_ddr_idle',malformed_cnt='ingress_malformed_cnt')
     body += '''    wire [255:0] ep_to_fab_data;wire [31:0] ep_to_fab_keep;
@@ -249,7 +254,7 @@ def main():
     bridge.update(clk_eth='clk_eth',rst_eth='rst_eth',host_clk='clk_eth',host_resetn='!rst_eth')
     bridge.update({'m_'+name:'s_'+name for name in ['awaddr','awvalid','awready','wdata','wstrb','wvalid','wready','bresp','bvalid','bready','araddr','arvalid','arready','rdata','rresp','rvalid','rready']})
     body += instance('awg_eth_bridge','control_bridge_i',bridge,
-                     "#(.BUILD_ID(32'hD4B32026),.MAX_WORDS(256),.RX_FIFO_DEPTH(4096),.TX_FIFO_DEPTH(4096))")
+                     "#(.BUILD_ID(32'hD4B42026),.MAX_WORDS(256),.RX_FIFO_DEPTH(4096),.TX_FIFO_DEPTH(4096))")
     body += '''    wire [255:0] endpoint_rx_data,endpoint_tx_data,credit_data;
     wire [31:0] endpoint_rx_keep,endpoint_tx_keep,credit_keep;
     wire endpoint_rx_valid,endpoint_rx_ready,endpoint_rx_last,endpoint_rx_error;
@@ -277,7 +282,7 @@ def main():
         's_tready':'narrow_tx_ready','s_tuser':"1'b0"})
     endpoint = {name:name for name in ['stop_request','force_credit','session_active','credit_data','credit_keep','credit_valid','credit_ready','credit_last']}
     endpoint['stop_request']='endpoint_stop_request'
-    endpoint.update(clk='clk_eth',rst='rst_eth',arm='armed',rx_data_enable='rx_enable',
+    endpoint.update(clk='clk_eth',rst='rst_eth',arm='armed',rx_data_enable='tx_enable',
                     tx_idle='endpoint_tx_idle',malformed_cnt='endpoint_malformed_cnt')
     for side in ['rx','tx']:
         for name,width in [('hdr_valid',''),('hdr_ready',''),('src_ip' if side=='rx' else 'dst_ip','[31:0]'),
@@ -304,6 +309,9 @@ def main():
         **{'m_'+n:'credit_'+n for n in ['data','keep','valid','ready','last']}))
     body += 'endmodule\n`default_nettype wire\n'
     write_if_changed(ROOT/'rtl/stream_top.sv', body)
+    if args.top_only:
+        print('STREAM_TOP_GENERATED (staged inputs)')
+        return
     target=ROOT/'rtl/user_control_v22.v'
     if not target.exists():
         target.write_bytes((BASE/'rtl/v22_split/user_control_v22.v').read_bytes())

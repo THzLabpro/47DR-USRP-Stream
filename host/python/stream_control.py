@@ -8,6 +8,22 @@ import time
 REQUEST = struct.Struct('<HBBIIHHII')
 RESPONSE = struct.Struct('<HBBIIHHHHI')
 MAGIC = 0xa7e1
+BUILDS = {0xD4B32026: 'v1', 0xD4B42026: 'v2'}
+ETH_HZ = 312_500_000
+
+
+def credit_cycles(rate, watermark, target, requested=None):
+    """Reserve three quarters of the smaller window for jitter and return latency."""
+    if not 32 <= watermark <= 1 << 31 or watermark % 32:
+        raise ValueError('watermark must be 32-byte aligned within 32..2147483648')
+    if not 8160 <= target <= 1 << 31 or target // 8160 * 8160 < watermark:
+        raise ValueError('target must hold enough whole 8160-byte packets to reach the watermark')
+    sample_hz = int(float(rate) * 1_000_000)
+    maximum = min(watermark, target) * ETH_HZ // (4 * 4 * sample_hz)
+    cycles = min(625000, maximum) if requested is None else requested
+    if not 1 <= cycles <= min(maximum, 0xffffffff):
+        raise ValueError(f'credit-cycles must be 1..{maximum} for this rate and buffer')
+    return cycles
 
 
 class Control:
@@ -16,19 +32,19 @@ class Control:
         self.sequence = int(time.time_ns() & 0xffffffff) or 1
         self.mailbox_sequence = int(time.time_ns() & 0xffff) or 1
 
-    def transfer(self, address, count, values=None):
+    def transfer(self, address, count, values=None, *, info=False):
         if address % 4 or not 0 < count <= 256:
             raise ValueError('aligned address and 1..256 words required')
-        opcode = 1 if values is None else 2
+        opcode = 3 if info else (1 if values is None else 2)
         self.sequence = (self.sequence+1) & 0xffffffff
-        request = REQUEST.pack(MAGIC, 1, opcode, self.sequence, address, count, 0, 0, 0)
+        request = REQUEST.pack(MAGIC, 1, opcode, self.sequence, address, 0 if info else count, 0, 0, 0)
         if values is not None:
             if len(values) != count:
                 raise ValueError('write length mismatch')
             request += struct.pack('<'+'I'*count, *values)
         if self.dry_run:
             print(json.dumps(dict(peer=self.peer, port=self.port, request_hex=request.hex())))
-            return [0]*count if opcode == 1 else []
+            return [0]*count if opcode in (1, 3) else []
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.settimeout(self.timeout)
             sock.connect((self.peer, self.port))
@@ -48,10 +64,10 @@ class Control:
             raise RuntimeError('control response does not match request')
         if status or done != count:
             raise RuntimeError(f'register access failed status={status} word={error} completed={done}')
-        expected = 24 + (count*4 if opcode == 1 else 0)
+        expected = 24 + (count*4 if opcode in (1, 3) else 0)
         if len(response) != expected:
             raise RuntimeError('control response payload length mismatch')
-        return list(struct.unpack_from('<'+'I'*count, response, 24)) if opcode == 1 else []
+        return list(struct.unpack_from('<'+'I'*count, response, 24)) if opcode in (1, 3) else []
 
     def read(self, address, count=1):
         return self.transfer(address, count)
@@ -96,12 +112,19 @@ class Control:
                 raise TimeoutError('stream has not drained accepted DDR transactions')
             time.sleep(.01)
 
+    def firmware(self):
+        words = self.transfer(0, 16, info=True)
+        if not self.dry_run and words[:2] != [0x41574531, 1]:
+            raise RuntimeError('invalid bridge INFO response')
+        return {'build_id': f'0x{words[3]:08X}', 'firmware': BUILDS.get(words[3], 'unknown')}
+
     def status(self):
         stream = dict(zip(('underflow', 'overflow_packets', 'sequence_errors', 'axi_errors',
                           'level_bytes', 'free_bytes', 'consumed_low', 'consumed_high', 'iq_pair_errors'),
                          self.read(0x30, 9)))
         # 0x48 captures the complete consumed counter for the following high word.
         stream['consumed_samples'] = stream.pop('consumed_low') | stream.pop('consumed_high') << 32
+        stream.update(self.firmware())
         stream['state'] = self.read(0x08)[0]
         stream['bist_control'] = self.read(0x90)[0]
         words = self.read(0xa0, 12)
@@ -133,6 +156,9 @@ def main():
     direction.add_argument('--rx-only', action='store_true')
     direction.add_argument('--tx-only', action='store_true')
     configure.add_argument('--watermark', type=int, default=64 << 20)
+    configure.add_argument('--target-buffer-bytes', type=int, default=128 << 20,
+                           help='match the host --buffer-bytes for validation')
+    configure.add_argument('--credit-cycles', type=int, help='312.5 MHz cycles, auto by default')
     nco = commands.add_parser('nco')
     nco.add_argument('action', choices=['get', 'set'])
     nco.add_argument('target', type=lambda x: int(x, 0))
@@ -162,8 +188,12 @@ def main():
         old = control.read(0x0c)[0]
         control.write(0x0c, old | 1)
     elif args.command == 'configure':
-        if args.watermark < 32 or args.watermark > 1 << 31 or args.watermark % 32:
-            parser.error('watermark must be 32-byte aligned within 32..2147483648')
+        if args.digital_loopback and (args.rx_only or args.tx_only):
+            parser.error('digital loopback requires both directions')
+        try:
+            cycles = credit_cycles(args.rate, args.watermark, args.target_buffer_bytes, args.credit_cycles)
+        except ValueError as exc:
+            parser.error(str(exc))
         control.stop()
         flags = int(args.digital_loopback)*2+int(args.stop_on_gap)*4
         flags |= int(args.rx_only) << 4
@@ -172,6 +202,7 @@ def main():
         control.write(0x10, ['500', '250', '125', '62.5'].index(args.rate))
         control.write(0x14, args.watermark)
         control.write(0x28, int(args.wide))
+        control.write(0x2c, cycles)
         # Leave stream stopped. The separate start command arms HELLO/data.
         control.write(0x0c, flags)
     elif args.command == 'nco':

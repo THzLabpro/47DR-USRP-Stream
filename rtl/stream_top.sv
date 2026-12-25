@@ -196,7 +196,7 @@ module stream_top(
     wire [31:0] stream_tx_keep,stream_rx_keep;
     wire stream_tx_valid,stream_tx_ready,stream_tx_last,stream_rx_valid,stream_rx_ready,stream_rx_last;
     wire dac_valid,dac_ready;
-    wire adc_paired_valid,adc_pair_fault,adc_pair_fault_eth;
+    wire adc_paired_valid,adc_pair_fault,adc_pair_fault_eth,adc_pair_fault_sync;
     wire [31:0] adc_pair_errors_adc,adc_pair_errors;
     wire [2:0] pair_config;reg pair_clear_toggle=0,pair_enable_previous=0,pair_clear_seen=0;
     always @(posedge clk_eth)begin
@@ -207,7 +207,7 @@ module stream_top(
         end
     end
     stream_cdc_snapshot #(.WIDTH(3)) pair_config_i(.src_clk(clk_eth),
-        .src_data({digital_loopback,pair_clear_toggle,armed}),.dest_clk(adc_capture_clk),.dest_data(pair_config));
+        .src_data({digital_loopback,pair_clear_toggle,armed&&rx_enable}),.dest_clk(adc_capture_clk),.dest_data(pair_config));
     always @(posedge adc_capture_clk)begin
         if(!adc_axis_resetn)pair_clear_seen<=0;else pair_clear_seen<=pair_config[1];
     end
@@ -216,8 +216,9 @@ module stream_top(
         .i_data(m30_axis_tdata),.q_data(m31_axis_tdata),.i_valid(m30_axis_tvalid),.q_valid(m31_axis_tvalid),
         .m_data(adc_data),.m_valid(adc_paired_valid),.fault(adc_pair_fault),.errors(adc_pair_errors_adc));
     stream_cdc_snapshot #(.WIDTH(33)) pair_status_i(.src_clk(adc_capture_clk),
-        .src_data({adc_pair_fault,adc_pair_errors_adc}),.dest_clk(clk_eth),.dest_data({adc_pair_fault_eth,adc_pair_errors}));
+        .src_data({adc_pair_fault,adc_pair_errors_adc}),.dest_clk(clk_eth),.dest_data({adc_pair_fault_sync,adc_pair_errors}));
     wire endpoint_stop_request;
+    assign adc_pair_fault_eth=rx_enable&&adc_pair_fault_sync;
     assign stop_request=endpoint_stop_request||rx_link_loss||(adc_pair_fault_eth&&!digital_loopback);
     assign s30_axis_tdata=dac_data;assign s30_axis_tvalid=dac_valid;assign dac_ready=s30_axis_tready;
     assign led={halted||axi_error_cnt!=0,calibrated_eth&&ps_status[0]};
@@ -421,7 +422,7 @@ module stream_top(
         .adc_freeze(),
         .adc_clear_ov(),
         .sdr_info(32'h47535431),
-        .fw_ver(32'hD4B32026),
+        .fw_ver(32'hD4B42026),
         .adc_over_volt(8'd0),
         .dev_clk_locked(rf_resetn)
     );
@@ -656,6 +657,7 @@ module stream_top(
         .level_bytes(level_bytes),
         .free_bytes(free_bytes),
         .consumed_samples(consumed_samples),
+        .session_active(session_active),
         .eth_clk(clk_eth),
         .eth_rst(rst_eth),
         .ddr_clk(c0_ddr4_ui_clk),
@@ -867,7 +869,7 @@ module stream_top(
         .rx_non_ip(),
         .tx_frames()
     );
-    awg_eth_bridge #(.BUILD_ID(32'hD4B32026),.MAX_WORDS(256),.RX_FIFO_DEPTH(4096),.TX_FIFO_DEPTH(4096)) control_bridge_i(
+    awg_eth_bridge #(.BUILD_ID(32'hD4B42026),.MAX_WORDS(256),.RX_FIFO_DEPTH(4096),.TX_FIFO_DEPTH(4096)) control_bridge_i(
         .rx_hdr_valid(rx_hdr_valid),
         .rx_hdr_ready(rx_hdr_ready),
         .rx_src_ip(rx_src_ip),
@@ -998,7 +1000,7 @@ module stream_top(
         .clk(clk_eth),
         .rst(rst_eth),
         .arm(armed),
-        .rx_data_enable(rx_enable),
+        .rx_data_enable(tx_enable),
         .tx_idle(endpoint_tx_idle),
         .malformed_cnt(endpoint_malformed_cnt),
         .rx_hdr_valid(endpoint_rx_hdr_valid),

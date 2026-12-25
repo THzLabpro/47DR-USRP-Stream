@@ -2,7 +2,6 @@ import pathlib
 import socket
 import struct
 import sys
-import sys
 import threading
 import unittest
 from unittest import mock
@@ -15,6 +14,32 @@ class ControlTests(unittest.TestCase):
     def test_wire_sizes(self):
         self.assertEqual(REQUEST.size, 24)
         self.assertEqual(RESPONSE.size, 24)
+
+    def test_build_info(self):
+        for build, version in [(0xD4B32026, 'v1'), (0xD4B42026, 'v2'), (7, 'unknown')]:
+            ctl = Control()
+            with mock.patch.object(socket, 'socket') as make_socket:
+                sock = make_socket.return_value.__enter__.return_value
+                sock.recv.return_value = RESPONSE.pack(MAGIC, 1, 0x83, (ctl.sequence+1)&0xffffffff,
+                                                       0, 16, 0, 0, 0, 0) + struct.pack(
+                    '<16I', 0x41574531, 1, 256, build, *([0]*12))
+                self.assertEqual(ctl.firmware(), {'firmware': version, 'build_id': f'0x{build:08X}'})
+                request = REQUEST.unpack(sock.send.call_args.args[0])
+                self.assertEqual((request[2], request[4], request[5]), (3, 0, 0))
+
+    def test_credit_interval_and_packet_rounding(self):
+        cycles = stream_control.credit_cycles
+        self.assertEqual(cycles('500', 64 << 20, 128 << 20), 625000)
+        self.assertEqual(cycles('500', 65536, 131072), 2560)
+        self.assertEqual(cycles('125', 65536, 131072, 10000), 10000)
+        for target, interval in [(65536, 100), (131072, 0), (131072, 2561)]:
+            with self.assertRaises(ValueError):
+                cycles('500', 65536, target, interval)
+        with mock.patch.object(stream_control, 'Control') as ctl, mock.patch.object(
+                sys, 'argv', ['stream_control.py', 'configure', '--credit-cycles', '1250',
+                              '--watermark', '65536', '--target-buffer-bytes', '131072']):
+            stream_control.main()
+            ctl.return_value.write.assert_any_call(0x2c, 1250)
 
     def test_validation(self):
         control = Control(dry_run=True)

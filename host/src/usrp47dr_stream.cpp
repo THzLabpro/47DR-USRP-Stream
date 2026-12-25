@@ -11,6 +11,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <immintrin.h>
 #include <condition_variable>
 #include <cstring>
 #include <memory>
@@ -23,9 +25,9 @@ namespace {
 constexpr size_t STRIDE=(64+u47::PAYLOAD+63)&~size_t(63);
 constexpr uint32_t BOARD_STATUS_MASK=7u;
 constexpr auto CREDIT_TIMEOUT=std::chrono::milliseconds(1500);
-constexpr double TOKEN_RATE_BYTES_PER_SECOND=3.0e9; // 24 Gb/s, including protocol headers.
-constexpr double TOKEN_CAPACITY=16.0;
-constexpr double PACKET_BYTES=double(u47::HEADER+u47::PAYLOAD);
+// Ethernet header + IPv4 + UDP + FCS + preamble + IFG, without VLAN.
+constexpr double WIRE_OVERHEAD=66;
+constexpr double MAX_FRAME=u47::HEADER+u47::PAYLOAD+WIRE_OVERHEAD;
 std::mutex timer_mutex;
 unsigned timer_users=0;
 
@@ -78,6 +80,7 @@ struct u47_session {
     std::atomic<uint32_t> underflow{0},overflow{0},seq_err{0},status{0};
     std::atomic<int32_t> error{0};
     std::atomic<int64_t> last_credit_tick{0};
+    double bytes_per_second=0,burst_bytes=0;
     int send_buffer=0,recv_buffer=0;
     uint64_t next_tx_seq=0;
     ~u47_session() {
@@ -103,7 +106,7 @@ struct u47_session {
 static void transmit(u47_session *s) {
     tune_thread(s->cfg.tx_cpu);uint64_t packet_seq=0;
     auto hello_time=std::chrono::steady_clock::now()-std::chrono::seconds(1);
-    auto token_time=std::chrono::steady_clock::now();double tokens=TOKEN_CAPACITY;
+    auto token_time=std::chrono::steady_clock::now();double tokens=s->burst_bytes;
     auto blocked_since=std::chrono::steady_clock::time_point{};
     while(s->running) {
         auto now=std::chrono::steady_clock::now();
@@ -144,14 +147,24 @@ static void transmit(u47_session *s) {
         }
         blocked_since={};
 
-        const auto elapsed=std::chrono::duration<double>(now-token_time).count();
-        tokens=std::min(TOKEN_CAPACITY,tokens+elapsed*TOKEN_RATE_BYTES_PER_SECOND/PACKET_BYTES);
-        token_time=now;
-        if(tokens<1.0) {
-            auto wait_duration=std::chrono::duration<double>((1.0-tokens)*PACKET_BYTES/TOKEN_RATE_BYTES_PER_SECOND);
-            std::unique_lock<std::mutex> lock(s->tx_mutex);
-            s->tx_cv.wait_until(lock,now+std::chrono::duration_cast<std::chrono::steady_clock::duration>(wait_duration),[&]{return !s->running;});
-            continue;
+        const auto wire_bytes=packet_bytes+u47::HEADER+WIRE_OVERHEAD;
+        if(s->bytes_per_second>0) {
+            const auto elapsed=std::chrono::duration<double>(now-token_time).count();
+            tokens=std::min(s->burst_bytes,tokens+elapsed*s->bytes_per_second);
+            token_time=now;
+            if(tokens<wire_bytes) {
+                const double delay=(wire_bytes-tokens)/s->bytes_per_second;
+                // Windows timed waits can round microseconds to a full scheduler tick.
+                if(delay>=0.002) {
+                    std::unique_lock<std::mutex> lock(s->tx_mutex);
+                    s->tx_cv.wait_for(lock,std::chrono::duration<double>(std::min(0.1,delay-0.001)),
+                                      [&]{return !s->running;});
+                } else {
+                    const auto deadline=now+std::chrono::duration<double>(delay);
+                    while(s->running&&std::chrono::steady_clock::now()<deadline)_mm_pause();
+                }
+                continue;
+            }
         }
 
         u47::Header h;h.nsamples=uint16_t(m.n);h.pkt_seq=packet_seq;h.sample_seq=m.seq;
@@ -167,7 +180,8 @@ static void transmit(u47_session *s) {
             s->tx_cv.wait_for(lock,std::chrono::milliseconds(10),[&]{return !s->running;});
             continue;
         }
-        tokens-=1.0;s->tx_packets.fetch_add(1,std::memory_order_relaxed);
+        if(s->bytes_per_second>0)tokens-=wire_bytes;
+        s->tx_packets.fetch_add(1,std::memory_order_relaxed);
         ++packet_seq;s->tx.tail.store(t+1,std::memory_order_release);
     }
 }
@@ -235,14 +249,23 @@ void u47_default_config(u47_config *c) {
     c->target_buffer_bytes=128*1024*1024;c->tx_cpu=c->rx_cpu=-1;
 }
 int u47_open(const u47_config *c,u47_session **out) {
+    return u47_open_paced(c,out,0,-1);
+}
+int u47_open_paced(const u47_config *c,u47_session **out,int wide,double tx_gbps) {
     if(!out)return U47_INVALID;
     *out=nullptr;
+    if(tx_gbps==-1)tx_gbps=wide?24.0:18.5;
+    if((wide!=0&&wide!=1)||!std::isfinite(tx_gbps)||tx_gbps<0||
+       (!wide&&tx_gbps==0)||tx_gbps>(wide?40.0:18.5))return U47_INVALID;
     if(!c||c->struct_bytes!=sizeof(*c)||c->abi!=U47_ABI||!c->peer_ip||!c->peer_port||
        c->queue_blocks<2||c->queue_blocks>65536||c->target_buffer_bytes<8160||
        bool(c->custom_alloc)!=bool(c->custom_free))return U47_INVALID;
     WSADATA w{};if(WSAStartup(MAKEWORD(2,2),&w))return U47_IO;
     std::unique_ptr<u47_session> s(new(std::nothrow)u47_session);
     if(!s){WSACleanup();return U47_IO;}s->cfg=*c;s->owns_wsa=true;
+    s->bytes_per_second=tx_gbps*125000000.0;
+    // Leave at least half the 128 KiB receive FIFO for traffic already in flight.
+    s->burst_bytes=std::min(65536.0,(wide?8:4)*MAX_FRAME);
     if(!s->cfg.custom_alloc){s->cfg.custom_alloc=default_alloc;s->cfg.custom_free=default_free;}
     try {
         for(Queue *q:{&s->tx,&s->rx}) {

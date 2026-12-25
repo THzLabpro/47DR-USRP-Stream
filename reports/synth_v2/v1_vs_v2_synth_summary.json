@@ -3,8 +3,8 @@
   "part":"xczu47dr-fsve1156-2-i",
   "evidence":"v1 existing reports/system versus v2 in-memory synth_design",
   "resources":{
-    "lut":{"v1":53611,"v2":71499},
-    "ff":{"v1":55561,"v2":69697},
+    "lut":{"v1":53611,"v2":71512},
+    "ff":{"v1":55561,"v2":69698},
     "bram":{"v1":163.5,"v2":144.5},
     "uram":{"v1":44,"v2":44},
     "dsp":{"v1":525,"v2":3}

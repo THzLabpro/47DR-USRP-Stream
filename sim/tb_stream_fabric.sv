@@ -17,7 +17,7 @@ module fabric_case #(parameter TX_ENABLE=1,parameter RX_ENABLE=1)(output reg don
     wire arvalid,arready,rready;reg rvalid=0,rlast=0;reg [255:0] rdata;
     stream_fabric #(.ADDR_WIDTH(13),.RX_SLOTS(TX_ENABLE?4:128)) dut(
         .eth_clk(eth),.eth_rst(rst),.ddr_clk(ddr),.ddr_rst(rst),.dac_clk(dac),.adc_clk(adc),.rf_rst(rst),.adc_rst(rst),
-        .calibrated(!rst),.tx_enable(1'(TX_ENABLE)),.rx_enable(1'(RX_ENABLE)),.enable(enable),.clear_stream(1'b0),.stop_request(stop_request),.net_tx_idle(net_tx_idle),
+        .calibrated(!rst),.session_active(1'b1),.tx_enable(1'(TX_ENABLE)),.rx_enable(1'(RX_ENABLE)),.enable(enable),.clear_stream(1'b0),.stop_request(stop_request),.net_tx_idle(net_tx_idle),
         .digital_loopback(1'(TX_ENABLE&&RX_ENABLE)),.stop_on_gap(1'b0),.rate_mode(2'd0),.start_watermark(32'd4096),
         .tx_data(tx_data),.tx_keep(32'hffffffff),.tx_valid(tx_valid),.tx_ready(tx_ready),.tx_last(tx_last),
         .rx_data(rx_data),.rx_keep(rx_keep),.rx_valid(rx_valid),.rx_ready(rx_ready),.rx_last(rx_last),

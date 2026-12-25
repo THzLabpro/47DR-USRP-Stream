@@ -429,7 +429,7 @@ int main(void)
 	INIT_STAGE(23);
 	/* Converter clocks and paired C2C datapaths are fixed in the generated bitstream. */
 	AXI_REG_WRITE(axi_lite_addr, 4 * 4, DAC_FABRIC_CLOCK_HZ / 4U);
-	printf("AWG INIT: RFDC datapath uses bitstream configuration (DAC x10, ADC /10, paired C2C, fine NCO 0 Hz)\r\n");
+	printf("AWG INIT: RFDC datapath uses bitstream configuration (DAC x10, ADC /10, paired C2C)\r\n");
 
     /* Check the active converter pair against the new XSA. No live acceptance
        is implied by compiling this source. These checks run after programming. */
@@ -448,8 +448,18 @@ int main(void)
                 printf("STREAM INIT FAILED: paired C2C x10 configuration mismatch type=%d block=%d\r\n",type,block);
                 return XRFDC_FAILURE;
             }
+            /* The locked RFDC IP starts at 1.5 GHz. Override the fine mixer
+               before MTS and keep the normal runtime mailbox available. */
+            if (XRFdc_ChangeNCOFreq(&RFdcInstPtr,type,3,block,0.0)!=XRFDC_SUCCESS ||
+                XRFdc_ChangeNCOPhase(&RFdcInstPtr,type,3,block,0.0)!=XRFDC_SUCCESS ||
+                XRFdc_GetMixerSettings(&RFdcInstPtr,type,3,block,&mixer)!=XRFDC_SUCCESS ||
+                !(mixer.Freq > -1e-6 && mixer.Freq < 1e-6) || mixer.PhaseOffset!=0.0) {
+                printf("STREAM INIT FAILED: NCO zero/readback type=%u tile=3 block=%u\r\n",type,block);
+                return XRFDC_FAILURE;
+            }
         }
     }
+    printf("STREAM INIT: Tile 3 fine mixers verified at 0 Hz, phase 0\r\n");
 	INIT_STAGE(40);
 	INIT_STAGE(41);
 //	Status = qmc_settings(&RFdcInstPtr, XRFDC_DAC_TILE);

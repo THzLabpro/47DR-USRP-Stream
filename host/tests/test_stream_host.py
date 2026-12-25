@@ -53,6 +53,30 @@ class HostStreamTests(unittest.TestCase):
         if not BENCH.is_file() or not PEER.is_file():
             raise unittest.SkipTest('run scripts/build_host.ps1 before native stream tests')
 
+    def test_native_pacing(self):
+        result = subprocess.run([str(PEER), '--pacing'], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('TX_PACING_TEST_PASS', result.stdout)
+        print(result.stdout.rstrip())
+
+    def test_full_credit_window_echo(self):
+        code, result = run_case('batched', '--continuous', '--tone', '0.03125', '--buffer-bytes',
+                                64 << 20, '--wide', seconds=2.0)
+        self.assertEqual(code, 0, result)
+        self.assertTrue(result['pass'], result)
+        self.assertGreater(result['samples_compared'] * 4, 64 << 20)
+        self.assertEqual(result['rx_sequence_gaps'], 0)
+        print('FULL_WINDOW_ECHO ' + json.dumps(result))
+
+    def test_periodic_tone_limited_echo(self):
+        code, result = run_case('batched', '--continuous', '--tone', '0.03125', '--buffer-bytes',
+                                1048576, '--tx-gbps', '1.28', seconds=1.5)
+        self.assertEqual(code, 0, result)
+        self.assertTrue(result['pass'], result)
+        expected = 1.28e9 * 2040 / (8 * 8258)
+        self.assertLess(abs(result['achieved_sps'] / expected - 1), 0.10, result)
+        print('LIMITED_ECHO ' + json.dumps(result))
+
     def test_high_throughput_has_no_timer_collapse(self):
         code, result = run_case('fast', '--continuous', '--rate', '40e6', seconds=1.5)
         self.assertEqual(code, 0, result)

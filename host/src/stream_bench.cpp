@@ -52,9 +52,11 @@ static void wait_for_work(uint32_t& spins) {
 int main(int argc,char **argv) {
     std::string mode="counter",ip="127.0.0.1";uint16_t port=9102;
     double seconds=10,rate=0,tone=0.03125;uint64_t limit=0,buffer_bytes=128*1024*1024;uint32_t queues=4096;
-    bool allow_faults=false,continuous=false;
+    bool allow_faults=false,continuous=false,wide=false;
+    double tx_gbps=-1;
     for(int i=1;i<argc;++i) {
         std::string a=argv[i];
+        if(a=="--wide"){wide=true;continue;}
         if(a=="--allow-faults"){allow_faults=true;continue;}
         if(a=="--continuous"){continuous=true;continue;}
         if(i+1>=argc){std::fprintf(stderr,"Missing option value\n");return 2;}
@@ -62,6 +64,7 @@ int main(int argc,char **argv) {
         if(a=="--mode")mode=v;else if(a=="--ip")ip=v;
         else if(a=="--port")port=uint16_t(std::stoul(v));
         else if(a=="--seconds")seconds=std::stod(v);
+        else if(a=="--tx-gbps")tx_gbps=std::stod(v);
         else if(a=="--rate")rate=std::stod(v);
         else if(a=="--samples")limit=std::stoull(v);
         else if(a=="--queues")queues=uint32_t(std::stoul(v));
@@ -79,9 +82,26 @@ int main(int argc,char **argv) {
         tone_sc16[2*j+1]=int16_t(std::lrint(6000*std::sin(phase))*4);
     }
     const auto step_reference=std::polar(1.0,-2*PI*tone);
+    // Reuse the exact SC16 waveform and the statistics of one full period.
+    // Only fold periods whose entire payload has matched byte for byte.
+    int16_t reference[2*(2040+32)];
+    std::complex<double> period_corr{},period_image{},period_adjacent{};
+    double period_power=0,period_phase=0;
+    for(unsigned j=0;j<2040+32;++j) {
+        reference[2*j]=tone_sc16[2*(j%32)];reference[2*j+1]=tone_sc16[2*(j%32)+1];
+        if(j<32) {
+            std::complex<double> z(reference[2*j],reference[2*j+1]);
+            unsigned k=(j+31)%32;
+            std::complex<double> prev(tone_sc16[2*k],tone_sc16[2*k+1]);
+            auto v=z*std::conj(prev);
+            period_corr+=z*std::conj(tone_table[j]);period_image+=z*tone_table[j];
+            period_adjacent+=v;period_power+=std::norm(z);
+            period_phase=std::max(period_phase,std::abs(std::arg(v*step_reference)));
+        }
+    }
     u47_config c{};u47_default_config(&c);c.peer_ip=ip.c_str();c.peer_port=port;c.queue_blocks=queues;
     c.target_buffer_bytes=buffer_bytes;u47_session *s=nullptr;
-    if(u47_open(&c,&s)){std::fprintf(stderr,"open failed\n");return 2;}
+    if(u47_open_paced(&c,&s,wide,tx_gbps)){std::fprintf(stderr,"open failed\n");return 2;}
     std::atomic<bool> producing{true};std::atomic<uint64_t> committed{0};auto begin=Clock::now();
     std::thread producer([&] {
         uint64_t seq=0;auto oscillator=std::complex<double>(1.0,0.0);
@@ -100,9 +120,7 @@ int main(int argc,char **argv) {
             if(mode=="tone") {
                 auto *p=static_cast<int16_t*>(b.data);
                 if(periodic_tone) {
-                    for(uint32_t j=0;j<2040;++j) {
-                        unsigned k=unsigned(seq+j)&31u;p[j*2]=tone_sc16[k*2];p[j*2+1]=tone_sc16[k*2+1];
-                    }
+                    std::memcpy(p,reference+2*(seq&31u),2040*4);
                 } else {
                     for(uint32_t j=0;j<2040;++j) {
                         p[j*2]=int16_t(std::lrint(6000*oscillator.real())*4);
@@ -120,7 +138,7 @@ int main(int argc,char **argv) {
         }
     });
     uint64_t compared=0,errors=0,received_end=0;
-    double power=0,phase_error_max=0,phase_error_ratio=0;std::complex<double> corr{},image{},mean{},adjacent{},previous{};
+    double power=0,phase_error_max=0,phase_error_ratio=0;std::complex<double> corr{},image{},adjacent{},previous{};
     bool have_previous=false,draining=false,drain_timeout=false,measurement_started=false;
     uint32_t observed_status=0;u47_stats final_stats{};
     auto measurement_start=Clock::now(),measurement_end=measurement_start,drain_begin=measurement_start;
@@ -149,16 +167,27 @@ int main(int argc,char **argv) {
             if(mode=="tone") {
                 auto *p=static_cast<int16_t*>(b.data);
                 auto oscillator=periodic_tone?tone_table[b.sample_seq&31u]:std::polar(1.0,2*PI*std::remainder(double(b.sample_seq)*tone,1.0));
+                const auto *expected=reference+2*(b.sample_seq&31u);
+                const bool exact=periodic_tone&&!std::memcmp(p,expected,b.nsamples*4);
                 for(uint32_t j=0;j<b.nsamples;++j) {
+                    // The first sample handles the cross-block transition (including gaps).
+                    if(exact&&j==1&&b.nsamples>32) {
+                        unsigned periods=(b.nsamples-1)/32;
+                        corr+=double(periods)*period_corr;image+=double(periods)*period_image;
+                        power+=periods*period_power;adjacent+=double(periods)*period_adjacent;
+                        phase_error_max=std::max(phase_error_max,period_phase);
+                        j+=periods*32;received_end+=periods*32;
+                    }
+                    if(periodic_tone)oscillator=tone_table[(b.sample_seq+j)&31u];
                     std::complex<double> z(p[2*j],p[2*j+1]);
-                    corr+=z*std::conj(oscillator);image+=z*oscillator;mean+=z;power+=std::norm(z);
+                    corr+=z*std::conj(oscillator);image+=z*oscillator;power+=std::norm(z);
                     if(have_previous&&b.sample_seq+j==received_end) {
                         auto v=z*std::conj(previous);adjacent+=v;auto error=v*step_reference;
                         if(error.real()>0)phase_error_ratio=std::max(phase_error_ratio,std::abs(error.imag()/error.real()));
                         else phase_error_max=std::max(phase_error_max,std::abs(std::arg(error)));
                     }
                     previous=z;have_previous=true;received_end=b.sample_seq+j+1;
-                    if(!periodic_tone)oscillator*=step_reference;
+                    if(!periodic_tone)oscillator*=std::conj(step_reference);
                 }
             } else {
                 auto *p=static_cast<uint8_t*>(b.data);

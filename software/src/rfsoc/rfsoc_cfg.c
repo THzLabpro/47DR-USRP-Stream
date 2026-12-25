@@ -118,7 +118,8 @@ u32 XRFdc_ChangeNCOFreq(XRFdc *InstancePtr, u32 Type, u32 Tile_Id, u32 Block_Id,
 	if (Status != XST_SUCCESS)
 		printf("Reset Type=%d NCO Tile#%d block%d fail\n", Type, Tile_Id,
 				Block_Id);
-	XRFdc_UpdateEvent(InstancePtr, Type, Tile_Id, Block_Id, XRFDC_EVENT_MIXER);
+	if (XRFdc_UpdateEvent(InstancePtr, Type, Tile_Id, Block_Id, XRFDC_EVENT_MIXER) != XRFDC_SUCCESS)
+		return XRFDC_FAILURE;
 	gpio_set_value(LMK_SYNC, 1);
 	gpio_set_value(LMK_SYNC, 0);
 	return Status;
@@ -144,7 +145,8 @@ u32 XRFdc_ChangeNCOPhase(XRFdc *InstancePtr, u32 Type, u32 Tile_Id,
 	if (Status != XST_SUCCESS)
 		printf("Reset Type=%d NCO Tile#%d block%d Phase_offset fail\n", Type,
 				Tile_Id, Block_Id);
-	XRFdc_UpdateEvent(InstancePtr, Type, Tile_Id, Block_Id, XRFDC_EVENT_MIXER);
+	if (XRFdc_UpdateEvent(InstancePtr, Type, Tile_Id, Block_Id, XRFDC_EVENT_MIXER) != XRFDC_SUCCESS)
+		return XRFDC_FAILURE;
 	gpio_set_value(LMK_SYNC, 1);
 	gpio_set_value(LMK_SYNC, 0);
 	return Status;

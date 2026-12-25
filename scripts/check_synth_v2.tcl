@@ -250,5 +250,14 @@ puts $summary_fd "  }"
 puts $summary_fd "}"
 close $summary_fd
 
+foreach path [list $eth_rx $eth_tx $mig_ui] {
+    set slack [lindex $path 1]
+    if {![string is double -strict $slack] || $slack <= 0} {error "Missing or failing clock: $path"}
+}
+if {$v2_cdc_text eq {} || [stream_critical_cdc_count $v2_cdc_text] != 0} {error "Critical CDC check failed"}
+if {[stream_read_text $v2_drc] eq {}} {error "Missing synthesis DRC"}
+foreach id {DCIRST-1 DPIP-2 DPOP-3 DPOP-4} {
+    if {[stream_report_id_count $v2_drc $id] != 0} {error "DRC violation: $id"}
+}
 puts "STREAM_SYNTH_V2_PASS"
 close_project

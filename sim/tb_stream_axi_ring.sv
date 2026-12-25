@@ -120,7 +120,7 @@ endmodule
 
 // Ordered, same-ID MIG model. Sixteen command slots, 45-cycle AR latency,
 // 20-cycle B latency and deterministic pseudo-random channel backpressure.
-module stream_test_mig #(parameter ADDR_WIDTH=18)(
+module stream_test_mig #(parameter ADDR_WIDTH=18,parameter SHARED=0)(
     input wire clk,rst,
     input wire [ADDR_WIDTH-1:0] awaddr,input wire [7:0] awlen,input wire awvalid,output wire awready,
     input wire [255:0] wdata,input wire [31:0] wstrb,input wire wlast,wvalid,output wire wready,
@@ -138,7 +138,28 @@ module stream_test_mig #(parameter ADDR_WIDTH=18)(
     integer cycle=0,araccepted=0,rcompleted=0;
     reg [31:0] random_state=32'h47ed9821;
     assign awready=(awtail-bhead<16)&&(|random_state[3:0]);
-    assign wready=(awtail!=awhead)&&(|random_state[7:4]);
+    // Optional shared DQ model: at most one 256-bit transfer per UI clock.
+    // A read occupies DQ when fetched from memory, before its AXI output register.
+    reg read_dir=0;
+    integer turn=0,turns=0,refresh_cycles=0;
+    wire refresh=SHARED&&(cycle%2340>=2235); // 350 ns per 7.8 us at 300 MHz
+    wire dq_free=!refresh&&turn==0;
+    wire read_pending=artail!=arhead&&cycle>=r_due[arhead%16];
+    wire write_pending=awtail!=awhead;
+    assign wready=write_pending&&(SHARED?(dq_free&&!read_dir):(|random_state[7:4]));
+    wire fetch=read_pending&&(!rvalid||rready)&&(SHARED?(dq_free&&read_dir):(|random_state[15:12]));
+    always @(posedge clk)begin
+        if(rst)begin read_dir<=0;turn<=0;turns<=0;refresh_cycles<=0;end
+        else if(SHARED)begin
+            if(refresh)refresh_cycles<=refresh_cycles+1;
+            else if(turn!=0)turn<=turn-1;
+            else if((read_dir&&write_pending&&(!read_pending||(fetch&&ar_length[arhead%16]==1)))||
+                    (!read_dir&&read_pending&&(!write_pending||(wvalid&&wready&&wlast))))begin
+                read_dir<=!read_dir;turn<=4;turns<=turns+1;
+            end
+            if((fetch&&wvalid&&wready)||(!dq_free&&(fetch||(wvalid&&wready))))$fatal(1,"DQ collision");
+        end
+    end
     assign arready=(artail-rcompleted<16)&&(|random_state[11:8]);
     assign bvalid=(btail!=bhead)&&(cycle>=b_due[bhead%16]);
     always @(posedge clk)begin
@@ -177,7 +198,7 @@ module stream_test_mig #(parameter ADDR_WIDTH=18)(
             if(rvalid&&rready)begin
                 rvalid<=0;rbeats<=rbeats+1;if(rlast)rcompleted<=rcompleted+1;
             end
-            if(artail!=arhead&&cycle>=r_due[arhead%16]&&(!rvalid||rready)&&(|random_state[15:12]))begin
+            if(fetch)begin
                 rdata<=memory[(ar_address[arhead%16]>>5)&((1<<(MEMORY_BITS-5))-1)]^(corrupt?256'd1:256'd0);
                 rvalid<=1;rlast<=ar_length[arhead%16]==1;
                 ar_address[arhead%16]<=ar_address[arhead%16]+32;ar_length[arhead%16]<=ar_length[arhead%16]-1;
@@ -187,7 +208,7 @@ module stream_test_mig #(parameter ADDR_WIDTH=18)(
     end
 endmodule
 
-module ring_pipeline_case(output reg done=0);
+module ring_pipeline_case #(parameter SHARED=0)(output reg done=0);
     localparam TOTAL=128*255;
     reg clk=0,rst=1,enable=1;always #1.666667 clk=~clk;
     reg [255:0] data=0;reg valid=0;wire ready,output_valid;wire [255:0] result;
@@ -205,7 +226,7 @@ module ring_pipeline_case(output reg done=0);
         .axi_bresp(2'd0),.axi_bvalid(bvalid),.axi_bready(bready),
         .axi_araddr(araddr),.axi_arlen(arlen),.axi_arvalid(arvalid),.axi_arready(arready),
         .axi_rdata(rdata),.axi_rresp(2'd0),.axi_rlast(rlast),.axi_rvalid(rvalid),.axi_rready(rready));
-    stream_test_mig mig(.clk(clk),.rst(rst),.awaddr(awaddr),.awlen(awlen),.awvalid(awvalid),.awready(awready),
+    stream_test_mig #(.SHARED(SHARED)) mig(.clk(clk),.rst(rst),.awaddr(awaddr),.awlen(awlen),.awvalid(awvalid),.awready(awready),
         .wdata(wdata),.wstrb(wstrb),.wlast(wlast),.wvalid(wvalid),.wready(wready),.bvalid(bvalid),.bready(bready),
         .araddr(araddr),.arlen(arlen),.arvalid(arvalid),.arready(arready),.rdata(rdata),.rlast(rlast),.rvalid(rvalid),.rready(rready),
         .corrupt(1'b0),.wbeats(wbeats),.rbeats(rbeats),.max_wout(max_wout),.max_rout(max_rout),.short_writes(short_writes),.merged_packets(merged_packets));
@@ -235,6 +256,14 @@ module ring_pipeline_case(output reg done=0);
     initial begin
         repeat(32)@(negedge clk);rst=0;
         send_range(0,TOTAL);wait(received==TOTAL);repeat(32)@(negedge clk);
+        if(SHARED)begin
+            // Include start-up, fill and final drain. Each payload word costs two DQ transfers.
+            utilization=100.0*(wbeats+rbeats)/mig.cycle;
+            if(wbeats!=TOTAL||rbeats!=TOTAL||errors||level||mig.turns==0||mig.refresh_cycles==0||
+               utilization>100.0||0.768*utilization<32.0)$fatal(1,"shared DDR throughput/accounting");
+            $display("DDR_SHARED_TEST_PASS cycles=%0d wbeats=%0d rbeats=%0d turns=%0d refresh_cycles=%0d efficiency_pct=%0.3f aggregate_Gbps=%0.3f payload_Gbps=%0.3f",mig.cycle,wbeats,rbeats,mig.turns,mig.refresh_cycles,utilization,0.768*utilization,0.384*utilization);
+            done=1;
+        end else begin
         utilization=100.0*(measure_w+measure_r)/(2.0*measure_cycles);
         if(utilization<70.0||max_wout<2||max_rout<2||errors||level||merged_packets==0||short_writes!=0)
             $fatal(1,"pipeline utilization=%f ow=%0d or=%0d err=%0d level=%0d merged=%0d short=%0d",utilization,max_wout,max_rout,errors,level,merged_packets,short_writes);
@@ -244,8 +273,13 @@ module ring_pipeline_case(output reg done=0);
         if(wbeats!=TOTAL+37||dut.committed_bytes!=19'((TOTAL+37)*32)||short_writes!=1||errors)$fatal(1,"STOP tail drain");
         $display("RING_PIPELINE_TEST_PASS r_latency=45 b_latency=20 queue_depth=16 max_wout=%0d max_rout=%0d utilization_pct=%0.3f utilization_denominator=2_times_steady_cycles cycles=%0d wbeats=%0d rbeats=%0d exact_samples=%0d merged_bursts=%0d stop_tail_beats=37",max_wout,max_rout,utilization,measure_cycles,measure_w,measure_r,TOTAL*8,merged_packets);
         done=1;
+        end
     end
     initial begin #2000000;$fatal(1,"pipeline timeout sent=%0d received=%0d",sent,received);end
+endmodule
+module tb_stream_ddr_shared;
+    wire done;ring_pipeline_case #(.SHARED(1)) test_i(done);
+    initial begin wait(done);$finish;end
 endmodule
 module tb_stream_axi_ring;
     wire legacy_done,pipeline_done;

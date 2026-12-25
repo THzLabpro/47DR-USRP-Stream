@@ -8,7 +8,7 @@ module stream_fabric #(parameter ADDR_WIDTH=31,parameter RX_SLOTS=128)(
     input wire dac_clk,input wire adc_clk,input wire rf_rst,input wire adc_rst,input wire calibrated,
     input wire enable,input wire clear_stream,input wire stop_request,
     input wire tx_enable=1'b1,input wire rx_enable=1'b1,
-    input wire net_tx_idle=1'b1,
+    input wire session_active,input wire net_tx_idle=1'b1,
     input wire digital_loopback,input wire stop_on_gap,input wire [1:0] rate_mode,
     input wire [31:0] start_watermark,
     input wire [255:0] tx_data,input wire [31:0] tx_keep,input wire tx_valid,
@@ -54,7 +54,7 @@ module stream_fabric #(parameter ADDR_WIDTH=31,parameter RX_SLOTS=128)(
     always @(posedge adc_clk)adc_pipe_rst<=adc_request_rst||adc_rst;
     assign armed=state==ACTIVE&&!stopped_by_peer;
     assign busy=state!=STOPPED;
-    assign running=state==ACTIVE&&(!tx_enable||ring_state_eth[2]);
+    assign running=state==ACTIVE&&(!tx_enable||ring_state_eth[2])&&(!rx_enable||session_active);
     assign halted=ingress_halted||stopped_by_peer;
     always @(posedge eth_clk)begin
         if(eth_rst)begin state<=RESET;reset_cycles<=0;stopped_by_peer<=0;end

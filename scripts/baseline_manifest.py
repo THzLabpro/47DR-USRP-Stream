@@ -2,9 +2,10 @@
 import argparse, hashlib, json, os, pathlib, time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-TREES = [pathlib.Path(r'D:\47DR_V21\01_board_release'),
-         pathlib.Path(r'D:\47DR_V21\02_project\rf_awg_eth_v1'),
-         pathlib.Path(r'D:\47DR_V21\47DR-AWG-Scope')]
+WORKSPACE = pathlib.Path(os.environ['ZU47DR_WORKSPACE']) if os.environ.get('ZU47DR_WORKSPACE') else ROOT.parents[1]
+TREES = [WORKSPACE / '01_board_release',
+         WORKSPACE / '02_project/rf_awg_eth_v1',
+         WORKSPACE / '47DR-AWG-Scope']
 # These four releases postdate the original inventory. Verify each against
 # its own SHA256SUMS.txt; never exclude any other new directory.
 EXCLUDE = {TREES[0] / name for name in ('v3_0_stream', 'v3_1_stream', 'v3_2_stream', 'v3_3_stream')}

@@ -2,10 +2,21 @@
 
 This build is a DDR component test. It contains no network or RFDC integration.
 """
+import argparse
+import os
 import pathlib
 import re
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-UCF = pathlib.Path(r'D:\47DR_reference\硬件资料\原理图\XCZU47DR\XCZU47DR-2FFVE1156I.ucf')
+_parser = argparse.ArgumentParser(description=__doc__)
+_parser.add_argument(
+    '--ucf',
+    type=pathlib.Path,
+    default=pathlib.Path(os.environ['ZU47DR_UCF']) if os.environ.get('ZU47DR_UCF')
+    else ROOT.parents[2] / '47DR_reference/硬件资料/原理图/XCZU47DR/XCZU47DR-2FFVE1156I.ucf',
+)
+UCF = _parser.parse_args().ucf
+if not UCF.is_file():
+    raise FileNotFoundError(f'Board UCF not found at {UCF}. Pass --ucf or set ZU47DR_UCF.')
 veo = ROOT/'build/ip_probe/ip_probe.gen/sources_1/ip/pl_ddr4/pl_ddr4.veo'
 entries = re.findall(r'\.(\w+)\([^)]*\),?\s*//\s*(input|output|inout) wire\s*(\[[^]]+\])?', veo.read_text())
 if len(entries) != 60:

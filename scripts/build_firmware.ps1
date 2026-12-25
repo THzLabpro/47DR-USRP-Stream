@@ -1,9 +1,32 @@
-param([string]$Xsa='', [switch]$ReuseBsp)
+﻿param([string]$Xsa='', [string]$ToolRoot=$env:AMD_TOOLS_ROOT, [switch]$ReuseBsp)
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 if(!$Xsa){$Xsa=Join-Path $root 'build\system\rf_usrp_stream_v1.xsa'}
 $Xsa=(Resolve-Path -LiteralPath $Xsa).Path
-$tool='D:\AMDDesignTools\2025.2'
+
+function Resolve-AmdToolRoot {
+    param([string]$ExplicitRoot)
+    $candidates = [System.Collections.Generic.List[string]]::new()
+    if ($ExplicitRoot) { $candidates.Add($ExplicitRoot) }
+    if ($env:XILINX_VITIS) { $candidates.Add((Split-Path -Parent $env:XILINX_VITIS)) }
+    $vitisCmd = Get-Command 'vitis.bat' -ErrorAction SilentlyContinue
+    if ($vitisCmd -and $vitisCmd.Source) {
+        $candidates.Add((Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $vitisCmd.Source))))
+    }
+    foreach ($drive in (Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue)) {
+        if (-not $drive.Root) { continue }
+        $candidates.Add((Join-Path $drive.Root 'AMDDesignTools\2025.2'))
+        $candidates.Add((Join-Path $drive.Root 'Xilinx\2025.2'))
+    }
+    foreach ($dir in $candidates) {
+        if ($dir -and (Test-Path -LiteralPath (Join-Path $dir 'Vitis\bin\vitis.bat'))) {
+            return (Resolve-Path -LiteralPath $dir).Path
+        }
+    }
+    throw 'Vitis 2025.2 not found. Pass -ToolRoot or set AMD_TOOLS_ROOT to your 2025.2 installation directory.'
+}
+
+$tool=Resolve-AmdToolRoot -ExplicitRoot $ToolRoot
 $out=Join-Path $root 'build\firmware'
 $bsp=Join-Path $out 'bsp'
 $workspace=Join-Path $bsp 'ws'

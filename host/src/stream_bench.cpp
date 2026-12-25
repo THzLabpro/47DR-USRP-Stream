@@ -221,7 +221,7 @@ int main(int argc,char **argv) {
         DWORD_PTR available=0,system=0;
         if(!GetProcessAffinityMask(GetCurrentProcess(),&available,&system))return 2;
         for(int cpu:{tx_cpu,rx_cpu})if(cpu>=0)available&=~(DWORD_PTR(1)<<cpu);
-        // Prefer distinct physical cores. On the four-core PC1 this uses
+        // Prefer distinct physical cores. On a four-core host this uses
         // CPU 1 as a last dedicated core, leaving CPU 0 available for RSS.
         DWORD bytes=0;
         GetLogicalProcessorInformation(nullptr,&bytes);

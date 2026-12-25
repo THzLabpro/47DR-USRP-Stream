@@ -2,11 +2,41 @@
 import argparse
 import os
 from pathlib import Path
+import shutil
+import string
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-BIN = Path(r'D:\AMDDesignTools\2025.2\Vivado\bin')
+
+
+def resolve_vivado_bin(explicit=None):
+    candidates = []
+    if explicit:
+        candidates.append(Path(explicit))
+    if os.environ.get('VIVADO_BIN'):
+        candidates.append(Path(os.environ['VIVADO_BIN']))
+    if os.environ.get('AMD_TOOLS_ROOT'):
+        candidates.append(Path(os.environ['AMD_TOOLS_ROOT']) / 'Vivado/bin')
+    if os.environ.get('XILINX_VIVADO'):
+        candidates.append(Path(os.environ['XILINX_VIVADO']) / 'bin')
+    which_xvlog = shutil.which('xvlog')
+    if which_xvlog:
+        candidates.append(Path(which_xvlog).resolve().parent)
+    for letter in string.ascii_uppercase:
+        drive = Path(f'{letter}:/')
+        if drive.exists():
+            candidates.append(drive / 'AMDDesignTools/2025.2/Vivado/bin')
+            candidates.append(drive / 'Xilinx/2025.2/Vivado/bin')
+            candidates.append(drive / 'Xilinx/Vivado/2025.2/bin')
+    for candidate in candidates:
+        if (candidate / 'xvlog.bat').is_file() or (candidate / 'xvlog').is_file():
+            return candidate.resolve()
+    raise FileNotFoundError(
+        'Vivado xsim tools not found. Set AMD_TOOLS_ROOT / VIVADO_BIN or pass --vivado-bin.'
+    )
+
+
 TESTS = """axi_ring axi_ring_capacity ingress rx halfband halfband_reference aux
 rate_chain loopback control endpoint cdc fabric mac256 bist iq_pair packet_mux
 control_drop ddr_shared mac256_line system_flow""".split()
@@ -33,7 +63,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('tests', nargs='*')
     parser.add_argument('--log-root', type=Path, default=ROOT/'reports/rtl_v2')
+    parser.add_argument('--vivado-bin', type=Path, default=None)
     args = parser.parse_args()
+    vivado_bin = resolve_vivado_bin(args.vivado_bin)
     tests = args.tests or TESTS
     if not set(tests) <= set(TESTS):
         parser.error('unknown test')
@@ -46,12 +78,12 @@ def main():
                if f.name not in ('ddr_bandwidth_top.sv', 'stream_top.sv')]
     sources += sorted((ROOT/'sim').glob('tb_*.sv'))
     sources += [ROOT/'rtl/eth/awg_eth_bridge.sv', axis/'axis_async_fifo.v',
-                axis/'axis_fifo.v', BIN.parent/'data/verilog/src/glbl.v']
+                axis/'axis_fifo.v', vivado_bin.parent/'data/verilog/src/glbl.v']
     with tempfile.TemporaryDirectory(prefix='stream_xsim_') as work:
         (Path(work)/'stream_integration.svh').write_text(integration_source())
         def run(tool, log, *options):
             with (logs/log).open('w') as output:
-                subprocess.run([BIN/(tool+'.bat'), *options], cwd=work, env=env,
+                subprocess.run([vivado_bin/(tool+'.bat'), *options], cwd=work, env=env,
                                stdout=output, stderr=subprocess.STDOUT, check=True,
                                creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS)
         run('xvlog', 'xvlog.log', '--sv', '-i', work, *sources)

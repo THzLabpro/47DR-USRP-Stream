@@ -1,12 +1,12 @@
-WNS_ns=0.004
-WHS_ns=0.010
+WNS_ns=0.009
+WHS_ns=0.011
 WPWS_ns=0.039
 DRC_errors=0
 Critical_CDC=0
 No_clock=0
 Unconstrained_internal=0
-Bus_skew_min_ns=2.550
-Bus_skew_paths=26
+Bus_skew_min_ns=2.453
+Bus_skew_paths=28
 RFDC_vendor_waivers=9
 SCOPE=FULL_STAGE_A_AND_WIDE_SYSTEM
 PASS=1

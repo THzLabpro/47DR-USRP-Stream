@@ -9,7 +9,11 @@ proc stream_prepare_build {root reports} {
     set history [file join $root reports archive_v1_signed]
     set metrics [file join $reports metrics.txt]
     set products {rf_usrp_stream_v1.bit rf_usrp_stream_v1.xsa routed.dcp post_synth.dcp}
-    if {![file exists $history] && ![file exists $saved] && [file isfile $metrics]} {
+    # The firmware backup can precede the first Vivado build. Never merge a
+    # partial system archive or overwrite an existing product.
+    set firmware_only [expr {[file isdirectory [file join $saved firmware]] &&
+        [glob -nocomplain -tails -directory $saved *] eq "firmware"}]
+    if {![file exists $history] && (![file exists $saved] || $firmware_only) && [file isfile $metrics]} {
         set fd [open $metrics r]
         set previous [read $fd]
         close $fd

@@ -5,13 +5,15 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 TREES = [pathlib.Path(r'D:\47DR_V21\01_board_release'),
          pathlib.Path(r'D:\47DR_V21\02_project\rf_awg_eth_v1'),
          pathlib.Path(r'D:\47DR_V21\47DR-AWG-Scope')]
-EXCLUDE = pathlib.Path(r'D:\47DR_V21\01_board_release\v3_0_stream')
+# These two project outputs have separate SHA256SUMS.txt manifests. Neither
+# belongs to the original protected inventory.
+EXCLUDE = {TREES[0] / 'v3_0_stream', TREES[0] / 'v3_1_stream'}
 
 def inventory():
     result = {}
     for tree in TREES:
         for directory, dirs, files in os.walk(tree, followlinks=False):
-            dirs[:] = [d for d in dirs if pathlib.Path(directory, d) != EXCLUDE]
+            dirs[:] = [d for d in dirs if pathlib.Path(directory, d) not in EXCLUDE]
             for name in files:
                 p = pathlib.Path(directory, name)
                 if p.is_symlink():

@@ -418,15 +418,11 @@ u32 change_baseSampleFreq(XRFdc *RFdcInstPtr, uint64_t sample_rate) {
 
 static u32 awg_nco_block(u32 target, u32 *type, u32 *tile, u32 *block)
 {
-	if (!type || !tile || !block || target > 3U) return MB_BAD_ARG;
+	/* Only block 0 is a digital path in this paired C2C design. */
+	if (!type || !tile || !block || (target != 0U && target != 2U)) return MB_BAD_ARG;
 	*tile = 3U;
-	if (target < 2U) {
-		*type = XRFDC_DAC_TILE;
-		*block = target == 0U ? 0U : 2U;
-	} else {
-		*type = XRFDC_ADC_TILE;
-		*block = target - 2U;
-	}
+	*type = target == 0U ? XRFDC_DAC_TILE : XRFDC_ADC_TILE;
+	*block = 0U;
 	return MB_OK;
 }
 
@@ -475,22 +471,17 @@ u32 awg_mbox_nco_set(XRFdc *dev, u32 target, int32_t freq_khz,
 		int32_t *actual_khz, u32 *nyquist)
 {
 	u32 type, tile, block, rc;
-	int32_t actual;
-	u32 zone;
+	if (!actual_khz || !nyquist) return MB_BAD_ARG;
 	if (target == 0xffU) {
-		static const u32 types[4] = {XRFDC_DAC_TILE, XRFDC_DAC_TILE,
-			XRFDC_ADC_TILE, XRFDC_ADC_TILE};
-		static const u32 blocks[4] = {0U, 2U, 0U, 1U};
-		static const int sign[4] = {1, 1, -1, -1};
-		for (u32 i = 0; i < 4U; ++i) {
-			rc = awg_nco_one_set(dev, types[i], 3U, blocks[i], sign[i] * freq_khz, &actual, &zone);
-			if (rc != MB_OK) return rc;
-			if (i == 0U) { if (actual_khz) *actual_khz = actual; if (nyquist) *nyquist = zone; }
-		}
-		return MB_OK;
+		int32_t adc_actual;
+		u32 adc_zone;
+		if (freq_khz == INT32_MIN) return MB_OUT_OF_RANGE;
+		rc = awg_nco_one_set(dev, XRFDC_DAC_TILE, 3U, 0U, freq_khz, actual_khz, nyquist);
+		if (rc != MB_OK) return rc;
+		return awg_nco_one_set(dev, XRFDC_ADC_TILE, 3U, 0U, -freq_khz, &adc_actual, &adc_zone);
 	}
 	rc = awg_nco_block(target, &type, &tile, &block);
-	if (rc != MB_OK || !actual_khz || !nyquist) return MB_BAD_ARG;
+	if (rc != MB_OK) return rc;
 	return awg_nco_one_set(dev, type, tile, block, freq_khz, actual_khz, nyquist);
 }
 

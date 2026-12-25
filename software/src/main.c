@@ -431,32 +431,36 @@ int main(void)
 	AXI_REG_WRITE(axi_lite_addr, 4 * 4, DAC_FABRIC_CLOCK_HZ / 4U);
 	printf("AWG INIT: RFDC datapath uses bitstream configuration (DAC x10, ADC /10, paired C2C)\r\n");
 
-    /* Check the active converter pair against the new XSA. No live acceptance
-       is implied by compiling this source. These checks run after programming. */
+    /* Tile 3 occupies bits 15:12 (analog) and 31:28 (digital). The high-speed
+       ADC uses two slices per input. Each C2C pair has one logical mixer. */
+    const u32 paths_mask = 0xf000f000U;
+    const u32 adc_paths = AXI_REG_READ(XPAR_XRFDC_0_BASEADDR, XRFDC_ADC_PATHS_ENABLED_OFFSET);
+    const u32 dac_paths = AXI_REG_READ(XPAR_XRFDC_0_BASEADDR, XRFDC_DAC_PATHS_ENABLED_OFFSET);
+    if ((adc_paths & paths_mask) != 0x3000f000U || (dac_paths & paths_mask) != 0x10005000U) {
+        printf("STREAM INIT FAILED: Tile 3 path masks ADC=%08x DAC=%08x\r\n",adc_paths,dac_paths);
+        return XRFDC_FAILURE;
+    }
     for (u32 type=XRFDC_ADC_TILE;type<=XRFDC_DAC_TILE;++type) {
-        for (u32 channel=0;channel<2;++channel) {
-            /* High-speed ADC driver IDs are 0/1, DAC IDs are 0/2. */
-            u32 block=(type==XRFDC_ADC_TILE)?channel:channel*2U;
-            u32 factor=0;
-            XRFdc_Mixer_Settings mixer;
-            int status=(type==XRFDC_ADC_TILE)?
-                XRFdc_GetDecimationFactor(&RFdcInstPtr,3,block,&factor):
-                XRFdc_GetInterpolationFactor(&RFdcInstPtr,3,block,&factor);
-            if (status!=XRFDC_SUCCESS || factor!=10U ||
-                XRFdc_GetMixerSettings(&RFdcInstPtr,type,3,block,&mixer)!=XRFDC_SUCCESS ||
-                mixer.MixerType!=XRFDC_MIXER_TYPE_FINE || mixer.MixerMode!=XRFDC_MIXER_MODE_C2C) {
-                printf("STREAM INIT FAILED: paired C2C x10 configuration mismatch type=%d block=%d\r\n",type,block);
-                return XRFDC_FAILURE;
-            }
-            /* The locked RFDC IP starts at 1.5 GHz. Override the fine mixer
-               before MTS and keep the normal runtime mailbox available. */
-            if (XRFdc_ChangeNCOFreq(&RFdcInstPtr,type,3,block,0.0)!=XRFDC_SUCCESS ||
-                XRFdc_ChangeNCOPhase(&RFdcInstPtr,type,3,block,0.0)!=XRFDC_SUCCESS ||
-                XRFdc_GetMixerSettings(&RFdcInstPtr,type,3,block,&mixer)!=XRFDC_SUCCESS ||
-                !(mixer.Freq > -1e-6 && mixer.Freq < 1e-6) || mixer.PhaseOffset!=0.0) {
-                printf("STREAM INIT FAILED: NCO zero/readback type=%u tile=3 block=%u\r\n",type,block);
-                return XRFDC_FAILURE;
-            }
+        const u32 block=0U;
+        u32 factor=0;
+        XRFdc_Mixer_Settings mixer;
+        int status=(type==XRFDC_ADC_TILE)?
+            XRFdc_GetDecimationFactor(&RFdcInstPtr,3,block,&factor):
+            XRFdc_GetInterpolationFactor(&RFdcInstPtr,3,block,&factor);
+        if (status!=XRFDC_SUCCESS || factor!=10U ||
+            XRFdc_GetMixerSettings(&RFdcInstPtr,type,3,block,&mixer)!=XRFDC_SUCCESS ||
+            mixer.MixerType!=XRFDC_MIXER_TYPE_FINE || mixer.MixerMode!=XRFDC_MIXER_MODE_C2C) {
+            printf("STREAM INIT FAILED: paired C2C x10 configuration mismatch type=%d block=%d\r\n",type,block);
+            return XRFDC_FAILURE;
+        }
+        /* The locked RFDC IP starts at 1.5 GHz. Override the fine mixer
+           before MTS and keep the normal runtime mailbox available. */
+        if (XRFdc_ChangeNCOFreq(&RFdcInstPtr,type,3,block,0.0)!=XRFDC_SUCCESS ||
+            XRFdc_ChangeNCOPhase(&RFdcInstPtr,type,3,block,0.0)!=XRFDC_SUCCESS ||
+            XRFdc_GetMixerSettings(&RFdcInstPtr,type,3,block,&mixer)!=XRFDC_SUCCESS ||
+            !(mixer.Freq > -1e-6 && mixer.Freq < 1e-6) || mixer.PhaseOffset!=0.0) {
+            printf("STREAM INIT FAILED: NCO zero/readback type=%u tile=3 block=%u\r\n",type,block);
+            return XRFDC_FAILURE;
         }
     }
     printf("STREAM INIT: Tile 3 fine mixers verified at 0 Hz, phase 0\r\n");
@@ -464,21 +468,66 @@ int main(void)
 	INIT_STAGE(41);
 //	Status = qmc_settings(&RFdcInstPtr, XRFDC_DAC_TILE);
 	mdelay(100);
-	printf("AWG INIT: starting MTS\r\n");
-	INIT_STAGE(50);
-	Status=-1;
-	for (int mts_attempt=1; mts_attempt<=10 && Status != XRFDC_SUCCESS; ++mts_attempt) {
-		Status = RFdcDcp_Example(&RFdcInstPtr, &lmk04828_spi);
-		if (Status != XRFDC_SUCCESS) {
-			printf("AWG INIT: MTS attempt %d/10 failed, status=0x%08x\r\n",
-			       mts_attempt, (unsigned int)Status);
-			mdelay(500);
+    INIT_STAGE(50);
+    u32 mts_mask[2] = {0, 0};
+    for (u32 type=XRFDC_ADC_TILE; type<=XRFDC_DAC_TILE; ++type) {
+        for (u32 tile=0; tile<4; ++tile) {
+            u32 enabled=0;
+            if (XRFdc_GetMTSEnable(&RFdcInstPtr,type,tile,&enabled)!=XRFDC_SUCCESS)
+                return XRFDC_FAILURE;
+            if (enabled) mts_mask[type] |= 1U << tile;
+        }
+    }
+    printf("STREAM INIT: MTS enable masks ADC=0x%x DAC=0x%x\r\n",
+           mts_mask[XRFDC_ADC_TILE],mts_mask[XRFDC_DAC_TILE]);
+    if ((mts_mask[XRFDC_ADC_TILE] & mts_mask[XRFDC_DAC_TILE] & 8U)==0U) {
+        printf("STREAM INIT: single-tile Tile 3 mode (cross-tile MTS disabled in IP, skipped)\r\n");
+        XRFdc_IPStatus ip={0};
+        if (XRFdc_GetIPStatus(&RFdcInstPtr,&ip)!=XRFDC_SUCCESS ||
+            ip.ADCTileStatus[3].TileState!=XRFDC_STATE_FULL ||
+            ip.DACTileStatus[3].TileState!=XRFDC_STATE_FULL) {
+            printf("STREAM INIT FAILED: Tile 3 states ADC=%u DAC=%u\r\n",
+                   ip.ADCTileStatus[3].TileState,ip.DACTileStatus[3].TileState);
+            return XRFDC_FAILURE;
+        }
+        for (u32 type=XRFDC_ADC_TILE; type<=XRFDC_DAC_TILE; ++type) {
+            u8 fifo=0;
+            XRFdc_BlockStatus block_status={0};
+            if (XRFdc_SetupFIFO(&RFdcInstPtr,type,3,1)!=XRFDC_SUCCESS ||
+                XRFdc_GetFIFOStatus(&RFdcInstPtr,type,3,&fifo)!=XRFDC_SUCCESS ||
+                XRFdc_GetBlockStatus(&RFdcInstPtr,type,3,0,&block_status)!=XRFDC_SUCCESS) {
+                printf("STREAM INIT FAILED: Tile 3 FIFO or clock query type=%u\r\n",type);
+                return XRFDC_FAILURE;
+            }
+            /* Fabric clock detector at tile control offset 0x84, distinct
+               from the clock distribution control register at 0x80. */
+            u32 clock=AXI_REG_READ(XPAR_XRFDC_0_BASEADDR,XRFDC_CTRL_STS_BASE(type,3)+0x84U);
+            printf("STREAM INIT: %s Tile 3 state=15 fifo=%u clock_detect=0x%x datapath_clocks=%u\r\n",
+                   type==XRFDC_ADC_TILE?"ADC":"DAC",fifo,clock,block_status.DataPathClocksStatus);
+            if (fifo!=1U || !(clock & 1U) || !block_status.DataPathClocksStatus) {
+                printf("STREAM INIT FAILED: Tile 3 FIFO or clock not ready type=%u\r\n",type);
+                return XRFDC_FAILURE;
+            }
+        }
+    } else if (mts_mask[XRFDC_ADC_TILE]==15U && mts_mask[XRFDC_DAC_TILE]==15U) {
+		printf("AWG INIT: starting MTS\r\n");
+		Status=-1;
+		for (int mts_attempt=1; mts_attempt<=10 && Status != XRFDC_SUCCESS; ++mts_attempt) {
+			Status = RFdcDcp_Example(&RFdcInstPtr, &lmk04828_spi);
+			if (Status != XRFDC_SUCCESS) {
+				printf("AWG INIT: MTS attempt %d/10 failed, status=0x%08x\r\n",
+				       mts_attempt, (unsigned int)Status);
+				mdelay(500);
+			}
 		}
-	}
-	if (Status != XRFDC_SUCCESS) {
-		printf("AWG INIT FAILED: MTS retries exhausted, status=%d\r\n", Status);
-		return XRFDC_FAILURE;
-	}
+		if (Status != XRFDC_SUCCESS) {
+			printf("AWG INIT FAILED: MTS retries exhausted, status=%d\r\n", Status);
+			return XRFDC_FAILURE;
+		}
+    } else {
+        printf("STREAM INIT FAILED: partial cross-tile MTS configuration\r\n");
+        return XRFDC_FAILURE;
+    }
 	printf("RFdcDcp initial Successful\n");
 	printf("AWG INIT: RF initialization stages complete\r\n");
 	INIT_STAGE(90);

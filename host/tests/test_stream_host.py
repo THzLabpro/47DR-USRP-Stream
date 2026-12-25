@@ -68,6 +68,45 @@ class HostStreamTests(unittest.TestCase):
         self.assertEqual(result['rx_sequence_gaps'], 0)
         print('FULL_WINDOW_ECHO ' + json.dumps(result))
 
+    def test_steady_tone_direction_and_packet_boundary(self):
+        import sys
+        sys.path.insert(0, str(ROOT/'host/python'))
+        from protocol_simulator import HEADER, STAT, MAGIC, VERSION, HELLO, RX, TX, CREDIT
+        import math
+        import struct
+        for sign, jump in ((1, False), (-1, False), (1, True)):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+                peer.bind(('127.0.0.1', 0))
+                peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+                peer.settimeout(3)
+                command = [str(BENCH), '--port', str(peer.getsockname()[1]), '--mode', 'tone',
+                           '--tone', '0.375', '--samples', str(100*2040), '--amplitude', '2048',
+                           '--seconds', '4', '--tx-gbps', '0.1']
+                with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as proc:
+                    for k in range(101):
+                        data, addr = peer.recvfrom(9000)
+                        _, _, kind, _, n, pkt, seq, _ = HEADER.unpack_from(data)
+                        self.assertEqual(kind, TX if k else HELLO)
+                        if k:
+                            # A startup inversion must not contaminate the steady window.
+                            polarity = -1 if k == 1 or (jump and k >= 80) else 1
+                            values = struct.unpack_from('<4080h', data, 32)
+                            payload = struct.pack('<4080h', *(v*polarity*(sign if j%2 else 1)
+                                                              for j,v in enumerate(values)))
+                            peer.sendto(HEADER.pack(MAGIC, VERSION, RX, 0, n, pkt, seq, 1)+payload, addr)
+                        peer.sendto(STAT.pack(MAGIC, VERSION, CREDIT, 0, 0, k*2040,
+                                              1 << 20, 0, 0, 0, 0, k+1), addr)
+                    output, _ = proc.communicate(timeout=6)
+                    self.assertEqual(proc.returncode, 0, output)
+                    result = json.loads(output.split('RESULT ')[-1])
+                    self.assertEqual(result['steady_samples'], 204000-131072)
+                    self.assertEqual(result['steady_pairs'], result['steady_samples']-1)
+                    self.assertEqual(result['steady_reference'], sign*0.375)
+                    self.assertAlmostEqual(result['rx_rms_dbfs'], -12.04, places=2)
+                    self.assertAlmostEqual(result['steady_phase_step_max_rad'], math.pi if jump else 0, places=6)
+                    if sign == 1:
+                        self.assertAlmostEqual(result['max_phase_step_error_rad'], math.pi, places=6)
+
     def test_periodic_tone_limited_echo(self):
         code, result = run_case('batched', '--continuous', '--tone', '0.03125', '--buffer-bytes',
                                 1048576, '--tx-gbps', '1.28', seconds=1.5)

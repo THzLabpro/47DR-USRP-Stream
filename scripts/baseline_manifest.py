@@ -5,9 +5,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 TREES = [pathlib.Path(r'D:\47DR_V21\01_board_release'),
          pathlib.Path(r'D:\47DR_V21\02_project\rf_awg_eth_v1'),
          pathlib.Path(r'D:\47DR_V21\47DR-AWG-Scope')]
-# These two project outputs have separate SHA256SUMS.txt manifests. Neither
-# belongs to the original protected inventory.
-EXCLUDE = {TREES[0] / 'v3_0_stream', TREES[0] / 'v3_1_stream'}
+# These four releases postdate the original inventory. Verify each against
+# its own SHA256SUMS.txt; never exclude any other new directory.
+EXCLUDE = {TREES[0] / name for name in ('v3_0_stream', 'v3_1_stream', 'v3_2_stream', 'v3_3_stream')}
 
 def inventory():
     result = {}
